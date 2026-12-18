@@ -1,13 +1,19 @@
 use std::time::Duration;
 
+use sentinel_core::{AlertKind, AlertMinLevel, AlertNotifier};
+use zeroize::Zeroizing;
+
 use crate::{
-    alerts::incident::{IncidentDispatcher, Provider},
+    alerts::{
+        incident::{IncidentDispatcher, Provider},
+        webhook_auth::{build_notifier, WebhookAuthConfig, WebhookSigner},
+    },
     args::WatchArgs,
     commands::{scan::prepare_scan, EXIT_INVALID_ARGS},
     formatters::{render_json, render_text_with_options},
 };
 
-pub async fn run_watch(args: WatchArgs) -> i32 {
+pub async fn run_watch(mut args: WatchArgs) -> i32 {
     if args.scan.baseline.is_some() || args.scan.fail_on_regression {
         eprintln!("Error: baseline comparison is available with sentinel scan");
         return EXIT_INVALID_ARGS;
@@ -31,18 +37,21 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
 
     let providers = [
         args.pagerduty_routing_key
+            .take()
             .map(|routing_key| Provider::PagerDuty {
                 endpoint: "https://events.pagerduty.com/v2/enqueue"
                     .parse()
                     .expect("valid PagerDuty URL"),
                 routing_key,
             }),
-        args.opsgenie_api_key.map(|api_key| Provider::Opsgenie {
-            endpoint: "https://api.opsgenie.com/v2/alerts"
-                .parse()
-                .expect("valid Opsgenie URL"),
-            api_key,
-        }),
+        args.opsgenie_api_key
+            .take()
+            .map(|api_key| Provider::Opsgenie {
+                endpoint: "https://api.opsgenie.com/v2/alerts"
+                    .parse()
+                    .expect("valid Opsgenie URL"),
+                api_key,
+            }),
     ];
     let mut dispatchers: Vec<_> = match providers
         .into_iter()
@@ -53,6 +62,45 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
         Ok(value) => value,
         Err(_) => {
             eprintln!("Error: could not initialize incident HTTP client");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+
+    // Extract auth credentials and webhook URL before further borrows of args.
+    let webhook_url = args.scan.alert_webhook.clone();
+    let webhook_secret = args.scan.webhook_secret.take();
+    let webhook_bearer_token = args.scan.webhook_bearer_token.take();
+
+    // Build the optional webhook alert notifier with authentication.
+    let webhook_notifier = if let Some(ref url) = webhook_url {
+        let auth_config = WebhookAuthConfig {
+            signer: webhook_secret.map(|s| WebhookSigner::new(s.into_bytes())),
+            bearer_token: webhook_bearer_token.map(Zeroizing::new),
+        };
+        match build_notifier(url.as_str(), auth_config) {
+            Ok(n) => Some(n),
+            Err(error) => {
+                eprintln!("Error: {error}");
+                return EXIT_INVALID_ARGS;
+            }
+        }
+    } else {
+        None
+    };
+
+    let alert_kind = match args.scan.alert_kind.as_str() {
+        "slack" => AlertKind::Slack,
+        "discord" => AlertKind::Discord,
+        _ => {
+            eprintln!("Error: unsupported --alert-kind");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+    let alert_min_level = match args.scan.alert_min_level.as_str() {
+        "warn" => AlertMinLevel::Warn,
+        "critical" => AlertMinLevel::Critical,
+        _ => {
+            eprintln!("Error: unsupported --alert-min-level");
             return EXIT_INVALID_ARGS;
         }
     };
@@ -72,6 +120,12 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                 for dispatcher in &mut dispatchers {
                     if let Err(error) = dispatcher.observe(&report, &keys).await {
                         eprintln!("Watch notification failed: {error}");
+                    }
+                }
+                if let Some(notifier) = &webhook_notifier {
+                    if let Err(_error) = notifier.notify(&report, alert_kind, alert_min_level).await
+                    {
+                        eprintln!("Warning: alert delivery failed");
                     }
                 }
             }

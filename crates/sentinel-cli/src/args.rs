@@ -357,6 +357,31 @@ pub struct ScanArgs {
     #[arg(long = "alert-min-level", default_value = "warn", value_parser = ["warn", "critical"])]
     pub alert_min_level: String,
 
+    /// HMAC-SHA256 signing secret for outgoing webhook requests
+    ///
+    /// When set, every alert request includes X-Sentinel-Timestamp and
+    /// X-Sentinel-Signature headers.  Receiving endpoints can verify the
+    /// signature independently with the same secret.
+    #[arg(
+        long = "webhook-secret",
+        env = "SENTINEL_WEBHOOK_SECRET",
+        value_name = "SECRET",
+        hide_env_values = true
+    )]
+    pub webhook_secret: Option<String>,
+
+    /// Bearer token for outgoing webhook requests
+    ///
+    /// When set, every alert request includes an Authorization: Bearer <token>
+    /// header.
+    #[arg(
+        long = "webhook-bearer-token",
+        env = "SENTINEL_WEBHOOK_BEARER_TOKEN",
+        value_name = "TOKEN",
+        hide_env_values = true
+    )]
+    pub webhook_bearer_token: Option<String>,
+
     /// Replay an offline .sentinel-snap ledger snapshot instead of querying RPC
     #[arg(long = "snapshot", value_name = "PATH")]
     pub snapshot: Option<String>,

@@ -19,8 +19,9 @@ use sentinel_core::domain::{
 use sentinel_core::error::SentinelError;
 use sentinel_core::ports::reader::LedgerReader;
 use sentinel_core::usecases::{fetch_network_limits, ScanContractUseCase, ScanRequest, TTLReport};
-use sentinel_core::{AlertKind, AlertMinLevel, AlertNotifier, WebhookAlertNotifier};
+use sentinel_core::{AlertKind, AlertMinLevel, AlertNotifier};
 
+use crate::alerts::webhook_auth::{build_notifier, WebhookAuthConfig, WebhookSigner};
 use crate::args::ScanArgs;
 #[cfg(feature = "parquet")]
 use crate::formatters::render_parquet;
@@ -28,6 +29,7 @@ use crate::formatters::{
     render_csv, render_json_with_diff, render_markdown, render_ndjson, render_sarif,
     render_text_with_diff_and_options,
 };
+use zeroize;
 
 /// Exit code: All evaluated storage entries have status OK.
 pub const EXIT_OK: i32 = 0;
@@ -591,7 +593,17 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
     };
 
     if let Some(webhook) = args.alert_webhook.as_deref() {
-        let notifier = match WebhookAlertNotifier::new(webhook) {
+        let auth_config = WebhookAuthConfig {
+            signer: args
+                .webhook_secret
+                .take()
+                .map(|s| WebhookSigner::new(s.into_bytes())),
+            bearer_token: args
+                .webhook_bearer_token
+                .take()
+                .map(zeroize::Zeroizing::new),
+        };
+        let notifier = match build_notifier(webhook, auth_config) {
             Ok(notifier) => notifier,
             Err(error) => {
                 eprintln!("Error: {error}");

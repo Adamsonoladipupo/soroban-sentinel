@@ -37,6 +37,7 @@ arrow-schema = { workspace = true, optional = true }
 thiserror.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 stellar-xdr.workspace = true
 stellar-strkey.workspace = true
 toml = "0.8"

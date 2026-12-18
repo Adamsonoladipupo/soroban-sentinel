@@ -10,12 +10,23 @@ use crate::usecases::TTLReport;
 
 const MAX_ALERT_ENTRIES: usize = 100;
 
+/// A boxed function that receives the serialized request body and returns
+/// a list of extra HTTP headers to attach to the outgoing request.
+///
+/// Using `Box<dyn …>` avoids a generic type parameter on [`WebhookAlertNotifier`],
+/// keeping the public interface backward-compatible.
+type HeaderBuilder = Box<dyn Fn(&[u8]) -> Vec<(String, String)> + Send + Sync>;
+
 pub struct WebhookAlertNotifier {
     url: String,
     client: reqwest::Client,
+    /// Optional hook that generates authentication headers for each request.
+    /// When `None` the notifier behaves exactly as before.
+    header_builder: Option<HeaderBuilder>,
 }
 
 impl WebhookAlertNotifier {
+    /// Creates a new notifier without authentication (backward-compatible).
     pub fn new(url: impl Into<String>) -> SentinelResult<Self> {
         let url = url.into();
         let parsed = reqwest::Url::parse(&url).map_err(|_| invalid_url())?;
@@ -32,7 +43,31 @@ impl WebhookAlertNotifier {
             .map_err(|_| {
                 SentinelError::SerializationError("could not configure alert client".into())
             })?;
-        Ok(Self { url, client })
+        Ok(Self {
+            url,
+            client,
+            header_builder: None,
+        })
+    }
+
+    /// Attaches an authentication header builder.
+    ///
+    /// The closure receives the serialized JSON body bytes that will be sent
+    /// over the wire and returns a list of `(name, value)` header pairs.
+    ///
+    /// ```ignore
+    /// let notifier = WebhookAlertNotifier::new(url)?
+    ///     .with_auth_headers(|body| vec![
+    ///         ("X-Sentinel-Timestamp".into(), "1700000000".into()),
+    ///         ("X-Sentinel-Signature".into(), "deadbeef…".into()),
+    ///     ]);
+    /// ```
+    pub fn with_auth_headers<F>(mut self, builder: F) -> Self
+    where
+        F: Fn(&[u8]) -> Vec<(String, String)> + Send + Sync + 'static,
+    {
+        self.header_builder = Some(Box::new(builder));
+        self
     }
 
     fn payload(report: &TTLReport, kind: AlertKind, min_level: AlertMinLevel) -> Option<Value> {
@@ -98,13 +133,33 @@ impl AlertNotifier for WebhookAlertNotifier {
         let Some(payload) = Self::payload(report, kind, min_level) else {
             return Ok(false);
         };
-        let response = self
+
+        // Serialize the body once so the same bytes are both signed and sent.
+        let body_bytes = serde_json::to_vec(&payload)
+            .map_err(|e| SentinelError::SerializationError(e.to_string()))?;
+
+        // Build extra authentication headers from the serialized body.
+        let extra_headers: Vec<(String, String)> = self
+            .header_builder
+            .as_ref()
+            .map(|f| f(&body_bytes))
+            .unwrap_or_default();
+
+        let mut request = self
             .client
             .post(&self.url)
-            .json(&payload)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes);
+
+        for (name, value) in extra_headers {
+            request = request.header(name, value);
+        }
+
+        let response = request
             .send()
             .await
             .map_err(|_| SentinelError::RpcConnectionTimeout("alert delivery failed".into()))?;
+
         if !response.status().is_success() {
             return Err(SentinelError::RpcResponseError {
                 code: i64::from(response.status().as_u16()),
