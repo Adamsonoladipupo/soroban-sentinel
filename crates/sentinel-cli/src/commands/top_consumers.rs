@@ -1,12 +1,13 @@
 //! Rank the instance, code, and explicitly resolved keys from a normal scan.
 
-use sentinel_core::adapters::{parse_contract_id, SorobanRpcClient};
+use sentinel_core::adapters::parse_contract_id;
 use sentinel_core::usecases::{ScanContractUseCase, ScanRequest, TTLReport};
 use serde::Serialize;
 
 use super::{
-    build_rpc_reader, resolve_rpc_url, resolve_threshold_config, validate_circuit_breaker_args,
-    EXIT_INVALID_ARGS, EXIT_OK, EXIT_RPC_FAILURE,
+    build_reader_with_fallbacks, resolve_rpc_url, resolve_threshold_config,
+    validate_circuit_breaker_args, validate_fallback_rpc_urls, EXIT_INVALID_ARGS, EXIT_OK,
+    EXIT_RPC_FAILURE,
 };
 use crate::args::{StorageScanOptions, TopConsumersArgs};
 
@@ -25,13 +26,21 @@ pub(super) async fn scan_entries(
         options.circuit_breaker_cooldown,
     )
     .map_err(|_| (EXIT_INVALID_ARGS, "invalid circuit-breaker configuration"))?;
+    validate_fallback_rpc_urls(&options.fallback_rpc_urls)
+        .map_err(|_| (EXIT_INVALID_ARGS, "invalid fallback RPC URL"))?;
     let request = ScanRequest::new(id)
         .with_network(&options.network)
         .with_threshold_config(thresholds)
         .with_persistent_symbols(options.key.clone())
         .with_persistent_xdr_keys(options.key_xdr.clone())
         .with_persistent_key_exprs(options.key_expr.clone());
-    let reader = build_rpc_reader(SorobanRpcClient::new(url), cb_config);
+    let reader = build_reader_with_fallbacks(
+        url,
+        &options.fallback_rpc_urls,
+        std::time::Duration::from_secs(10),
+        None,
+        cb_config,
+    );
     ScanContractUseCase::new(reader)
         .execute(request)
         .await

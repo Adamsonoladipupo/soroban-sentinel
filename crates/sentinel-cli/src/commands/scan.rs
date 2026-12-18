@@ -9,7 +9,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use sentinel_core::adapters::{
-    validate_rpc_url, CircuitBreakerConfig, CircuitBreakerReader, SorobanRpcClient,
+    validate_rpc_url, CircuitBreakerConfig, CircuitBreakerReader, MultiRpcFailoverReader,
+    SorobanRpcClient,
 };
 use sentinel_core::domain::compare::{compare_reports, BaselineSnapshot, MAX_BASELINE_FILE_BYTES};
 use sentinel_core::domain::{
@@ -174,6 +175,61 @@ pub fn build_rpc_reader(
     }
 }
 
+/// Validates every URL in `fallback_rpc_urls`.
+///
+/// Returns `Err` with an actionable message on the first invalid URL.
+/// No network request is made.
+pub fn validate_fallback_rpc_urls(urls: &[String]) -> Result<(), String> {
+    for url in urls {
+        validate_rpc_url(url)
+            .map_err(|error| format!("--fallback-rpc-url '{}': {}", url, error))?;
+    }
+    Ok(())
+}
+
+/// Constructs a boxed [`LedgerReader`] from a primary client and optional
+/// fallback URLs.
+///
+/// - Zero fallbacks: returns the primary client wrapped in an optional circuit
+///   breaker, identical to the existing single-endpoint path.
+/// - One or more fallbacks: constructs a [`MultiRpcFailoverReader`] using
+///   all endpoints in declaration order. The circuit-breaker wrapper is not
+///   applied in this path because [`MultiRpcFailoverReader`] provides its own
+///   health-aware failover.
+pub fn build_reader_with_fallbacks(
+    primary_url: String,
+    fallback_urls: &[String],
+    rpc_timeout: Duration,
+    rpc_max_retries: Option<u32>,
+    cb_config: Option<CircuitBreakerConfig>,
+) -> Box<dyn LedgerReader> {
+    if fallback_urls.is_empty() {
+        let mut client = SorobanRpcClient::new_with_timeout(primary_url, rpc_timeout);
+        if let Some(retries) = rpc_max_retries {
+            let mut policy = client.retry_policy().clone();
+            policy.max_retries = retries;
+            client = client.with_retry_policy(policy);
+        }
+        return build_rpc_reader(client, cb_config);
+    }
+
+    let mut all_clients: Vec<SorobanRpcClient> = std::iter::once(primary_url)
+        .chain(fallback_urls.iter().cloned())
+        .map(|url| {
+            let mut client = SorobanRpcClient::new_with_timeout(url, rpc_timeout);
+            if let Some(retries) = rpc_max_retries {
+                let mut policy = client.retry_policy().clone();
+                policy.max_retries = retries;
+                client = client.with_retry_policy(policy);
+            }
+            client
+        })
+        .collect();
+    // Dedup consecutive identical URLs to avoid redundant failover entries.
+    all_clients.dedup_by(|a, b| a.rpc_url() == b.rpc_url());
+    Box::new(MultiRpcFailoverReader::new(all_clients))
+}
+
 /// Executes the contract scan command and returns the appropriate UNIX exit code.
 pub(super) fn prepare_scan(
     args: &ScanArgs,
@@ -206,18 +262,17 @@ pub(super) fn prepare_scan(
         args.circuit_breaker_threshold,
         args.circuit_breaker_cooldown,
     )?;
+    validate_fallback_rpc_urls(&args.fallback_rpc_urls)?;
     let url = resolve_rpc_url(&args.network, args.rpc_url.as_deref())?;
     let thresholds = resolve_threshold_config(args.threshold, args.critical_threshold)?;
-    let mut client = SorobanRpcClient::new_with_timeout(
+    let rpc_timeout = Duration::from_secs(args.rpc_timeout.unwrap_or(10));
+    let reader = build_reader_with_fallbacks(
         url,
-        Duration::from_secs(args.rpc_timeout.unwrap_or(10)),
+        &args.fallback_rpc_urls,
+        rpc_timeout,
+        args.rpc_max_retries,
+        cb_config,
     );
-    if let Some(retries) = args.rpc_max_retries {
-        let mut policy = client.retry_policy().clone();
-        policy.max_retries = retries;
-        client = client.with_retry_policy(policy);
-    }
-    let reader = build_rpc_reader(client, cb_config);
     let request = ScanRequest::new(&args.contract_id)
         .with_network(&args.network)
         .with_threshold_config(thresholds)
@@ -498,6 +553,12 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
         }
     };
 
+    // Validate all fallback URLs before any network requests.
+    if let Err(err) = validate_fallback_rpc_urls(&args.fallback_rpc_urls) {
+        eprintln!("Error: {}", err);
+        return EXIT_INVALID_ARGS;
+    }
+
     let baseline_snapshot = if let Some(ref path) = args.baseline {
         match load_and_validate_baseline(path, &args.contract_id, &args.network) {
             Ok(s) => Some(s),
@@ -565,14 +626,16 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
             }
         };
         let rpc_timeout = Duration::from_secs(args.rpc_timeout.unwrap_or(10));
-        let mut rpc_client = SorobanRpcClient::new_with_timeout(rpc_url.clone(), rpc_timeout);
-        if let Some(retries) = args.rpc_max_retries {
-            let mut policy = rpc_client.retry_policy().clone();
-            policy.max_retries = retries;
-            rpc_client = rpc_client.with_retry_policy(policy);
-        }
-        let network_reader = rpc_client.clone();
-        let reader = build_rpc_reader(rpc_client, cb_config);
+        // Keep a bare SorobanRpcClient for the network-limits query used by
+        // --recommend, which needs an owned client independent of the reader.
+        let network_reader = SorobanRpcClient::new_with_timeout(rpc_url.clone(), rpc_timeout);
+        let reader = build_reader_with_fallbacks(
+            rpc_url.clone(),
+            &args.fallback_rpc_urls,
+            rpc_timeout,
+            args.rpc_max_retries,
+            cb_config,
+        );
         match ScanContractUseCase::new(reader).execute(request).await {
             Ok(report) => (report, Some(network_reader), rpc_url),
             Err(err) => {

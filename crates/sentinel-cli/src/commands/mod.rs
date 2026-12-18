@@ -31,9 +31,9 @@ pub use network::run_network;
 pub use restore::run_restore;
 
 pub use scan::{
-    build_rpc_reader, resolve_rpc_url, resolve_threshold_config, run_scan,
-    validate_circuit_breaker_args, EXIT_CRITICAL_OR_ARCHIVED, EXIT_INVALID_ARGS, EXIT_OK,
-    EXIT_RPC_FAILURE, EXIT_WARN,
+    build_reader_with_fallbacks, build_rpc_reader, resolve_rpc_url, resolve_threshold_config,
+    run_scan, validate_circuit_breaker_args, validate_fallback_rpc_urls, EXIT_CRITICAL_OR_ARCHIVED,
+    EXIT_INVALID_ARGS, EXIT_OK, EXIT_RPC_FAILURE, EXIT_WARN,
 };
 pub mod doctor;
 pub mod watch;

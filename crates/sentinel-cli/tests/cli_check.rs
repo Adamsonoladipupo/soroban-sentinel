@@ -233,3 +233,159 @@ async fn monitoring_rpc_errors_are_unknown_without_leaking_response_details() {
         .code(3)
         .stdout("SENTINEL UNKNOWN - contract scan failed\n");
 }
+
+// ── Failover / fallback-rpc-url tests ──────────────────────────────────────
+
+/// Helper: returns a mock server that responds 503 to all requests.
+async fn mock_unavailable() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Manifest text with a single ok contract that uses `server_uri` as the RPC URL.
+fn single_contract_manifest(server_uri: &str) -> String {
+    format!(
+        "[defaults]\nrpc_url = '{server_uri}'\n[[contracts]]\nid = '{}'\nname = 'Healthy'\n",
+        stellar_strkey::Contract([4; 32])
+    )
+}
+
+// Test FH: Fleet check with fallback URL — primary 503, fallback succeeds.
+#[tokio::test]
+async fn fleet_check_fallback_primary_503_fallback_succeeds() {
+    let primary = mock_unavailable().await;
+    let fallback = mock_fleet().await;
+
+    let manifest = ManifestFile::new(format!(
+        "[defaults]\nrpc_url = '{}'\n{}",
+        primary.uri(),
+        contract([4; 32], "Healthy")
+    ));
+    manifest
+        .command()
+        .args(["--fallback-rpc-url", &fallback.uri()])
+        .assert()
+        .code(0);
+
+    // The primary must have been attempted.
+    assert!(
+        !primary.received_requests().await.unwrap().is_empty(),
+        "Primary was not attempted"
+    );
+    // The fallback must have been used.
+    assert!(
+        !fallback.received_requests().await.unwrap().is_empty(),
+        "Fallback was not contacted"
+    );
+}
+
+// Test FI: Fleet check — invalid fallback URL rejected before network.
+#[test]
+fn fleet_check_invalid_fallback_url_rejected() {
+    // Fleet mode (no contract_id argument, uses config) should exit 10.
+    let manifest = ManifestFile::new(format!(
+        "[defaults]\nrpc_url = 'https://soroban-testnet.stellar.org'\n{}",
+        contract([4; 32], "Token")
+    ));
+    manifest
+        .command()
+        .args(["--fallback-rpc-url", "file:///etc/shadow"])
+        .assert()
+        .code(10)
+        .stderr(predicate::str::contains("fallback-rpc-url"));
+}
+
+// Test FJ: Manifest with fallback_rpc_urls — fallback used when primary fails.
+#[tokio::test]
+async fn manifest_fallback_rpc_urls_used_when_primary_fails() {
+    let primary = mock_unavailable().await;
+    let fallback = mock_fleet().await;
+
+    let manifest = ManifestFile::new(format!(
+        "[defaults]\nrpc_url = '{}'\nfallback_rpc_urls = ['{}']\n{}",
+        primary.uri(),
+        fallback.uri(),
+        contract([4; 32], "Token")
+    ));
+    manifest.command().assert().code(0);
+
+    assert!(
+        !fallback.received_requests().await.unwrap().is_empty(),
+        "Manifest fallback was not used"
+    );
+}
+
+// Test FK: Manifest with invalid fallback_rpc_urls is rejected.
+#[test]
+fn manifest_invalid_fallback_rpc_url_rejected() {
+    let manifest = ManifestFile::new(format!(
+        "[defaults]\nrpc_url = 'https://soroban-testnet.stellar.org'\nfallback_rpc_urls = ['not-a-url']\n{}",
+        contract([4; 32], "Token")
+    ));
+    manifest
+        .command()
+        .assert()
+        .code(10)
+        .stderr(predicate::str::contains("fallback_rpc_urls"));
+}
+
+// Test FL: Manifest without fallback_rpc_urls still parses correctly.
+#[tokio::test]
+async fn manifest_without_fallback_rpc_urls_remains_valid() {
+    let server = mock_fleet().await;
+    let manifest = ManifestFile::new(single_contract_manifest(&server.uri()));
+    manifest.command().assert().code(0);
+}
+
+// Test FM: CLI --fallback-rpc-url overrides manifest fallback_rpc_urls.
+//
+// When the CLI provides fallback endpoints, they take precedence over the
+// manifest defaults (consistent with how --rpc-url overrides defaults.rpc_url).
+#[tokio::test]
+async fn cli_fallback_overrides_manifest_fallback() {
+    let primary = mock_unavailable().await;
+    // This is the manifest fallback — it should NOT be used.
+    let manifest_fallback = mock_unavailable().await;
+    // This is the CLI fallback — it SHOULD be used.
+    let cli_fallback = mock_fleet().await;
+
+    let manifest = ManifestFile::new(format!(
+        "[defaults]\nrpc_url = '{}'\nfallback_rpc_urls = ['{}']\n{}",
+        primary.uri(),
+        manifest_fallback.uri(),
+        contract([4; 32], "Token")
+    ));
+
+    manifest
+        .command()
+        .args(["--fallback-rpc-url", &cli_fallback.uri()])
+        .assert()
+        .code(0);
+
+    assert!(
+        !cli_fallback.received_requests().await.unwrap().is_empty(),
+        "CLI fallback was not used"
+    );
+    assert_eq!(
+        manifest_fallback.received_requests().await.unwrap().len(),
+        0,
+        "Manifest fallback should be overridden by CLI fallback"
+    );
+}
+
+// Test FN: Existing check invocations without fallback URLs still work.
+#[tokio::test]
+async fn existing_check_invocations_without_fallback_unchanged() {
+    let server = mock_fleet().await;
+    let manifest = ManifestFile::new(format!(
+        "[defaults]\nrpc_url = '{}'\n{}{}",
+        server.uri(),
+        contract([4; 32], "Governance"),
+        contract([1; 32], "Token"),
+    ));
+    manifest.command().assert().code(1); // Token is WARN
+}

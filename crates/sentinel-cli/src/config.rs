@@ -29,6 +29,9 @@ struct Manifest {
 struct Defaults {
     network: Option<String>,
     rpc_url: Option<String>,
+    /// Optional list of fallback Soroban RPC endpoints tried after the primary.
+    #[serde(default)]
+    fallback_rpc_urls: Vec<String>,
     #[serde(alias = "threshold")]
     warning_threshold: Option<u32>,
     critical_threshold: Option<u32>,
@@ -50,6 +53,7 @@ struct Contract {
 
 pub struct ManifestScan {
     pub rpc_url: String,
+    pub fallback_rpc_urls: Vec<String>,
     pub contracts: Vec<ContractScan>,
 }
 
@@ -87,6 +91,14 @@ fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, S
     if let Some(url) = &defaults.rpc_url {
         resolve_rpc_url(network, Some(url))
             .map_err(|_| "defaults.rpc_url must be a valid HTTP(S) URL".to_owned())?;
+    }
+    for (index, url) in defaults.fallback_rpc_urls.iter().enumerate() {
+        resolve_rpc_url(network, Some(url)).map_err(|_| {
+            format!(
+                "defaults.fallback_rpc_urls[{}] must be a valid HTTP(S) URL",
+                index
+            )
+        })?;
     }
     let endpoint = rpc_env.or(defaults.rpc_url.as_deref());
     let rpc_url = resolve_rpc_url(network, endpoint).map_err(|error| {
@@ -141,7 +153,11 @@ fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, S
         })
         .collect::<Result<_, _>>()?;
 
-    Ok(ManifestScan { rpc_url, contracts })
+    Ok(ManifestScan {
+        rpc_url,
+        fallback_rpc_urls: defaults.fallback_rpc_urls,
+        contracts,
+    })
 }
 
 #[cfg(test)]

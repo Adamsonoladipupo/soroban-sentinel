@@ -275,6 +275,12 @@ pub struct ScanArgs {
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
 
+    /// Additional Soroban RPC fallback endpoint (repeatable). When one or more
+    /// fallback endpoints are provided, `FailoverLedgerReader` is used and the
+    /// primary endpoint and all fallbacks are tried in priority order.
+    #[arg(long = "fallback-rpc-url", value_name = "URL")]
+    pub fallback_rpc_urls: Vec<String>,
+
     /// Target Stellar network: "testnet", "mainnet", "futurenet", or "local"
     #[arg(long, default_value = "testnet", value_name = "NETWORK")]
     pub network: String,
@@ -568,6 +574,10 @@ pub struct CheckArgs {
 pub struct StorageScanOptions {
     #[arg(long, env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
+    /// Additional Soroban RPC fallback endpoint (repeatable). When one or more
+    /// fallback endpoints are provided, `FailoverLedgerReader` is used.
+    #[arg(long = "fallback-rpc-url", value_name = "URL")]
+    pub fallback_rpc_urls: Vec<String>,
     #[arg(long, default_value = "testnet")]
     pub network: String,
     #[arg(long = "key")]

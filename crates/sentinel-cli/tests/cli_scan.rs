@@ -667,3 +667,284 @@ fn test_cli_scan_snapshot_conflicts_with_rpc_flags() {
         .code(10)
         .stderr(predicate::str::contains("cannot be combined with RPC"));
 }
+
+// ── Failover / fallback-rpc-url tests ──────────────────────────────────────
+
+/// Helper: mount a healthy mock RPC server that returns a contract with
+/// `live_until` ledgers remaining (relative to sequence 5_400_000).
+async fn mount_healthy_rpc(server: &MockServer, contract_id: [u8; 32], live_until: u32) {
+    let instance_key = derive_contract_instance_key(&contract_id).unwrap();
+    let instance_xdr = make_instance_xdr(contract_id);
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            match body["method"].as_str().unwrap() {
+                "getLatestLedger" => ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": { "sequence": 5_400_000, "protocolVersion": 22 }
+                })),
+                "getLedgerEntries" => ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": {
+                        "latestLedger": 5_400_000,
+                        "entries": [{
+                            "key": instance_key,
+                            "xdr": instance_xdr,
+                            "liveUntilLedgerSeq": live_until,
+                            "lastModifiedLedgerSeq": 5_390_000
+                        }]
+                    }
+                })),
+                // getLedgers is used for burn-rate sampling; return empty list.
+                "getLedgers" => ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": { "ledgers": [] }
+                })),
+                other => panic!("Unexpected method: {other}"),
+            }
+        })
+        .mount(server)
+        .await;
+}
+
+/// Helper: mount a mock server that always responds HTTP 503 (retryable error).
+async fn mount_unavailable_rpc(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(server)
+        .await;
+}
+
+// Test FA: Primary 503 → fallback succeeds → command exits 0
+#[tokio::test]
+async fn test_fallback_rpc_primary_503_fallback_succeeds() {
+    let primary = MockServer::start().await;
+    let fallback = MockServer::start().await;
+    let contract_id = [20u8; 32];
+    let contract_strkey = stellar_strkey::Contract(contract_id).to_string();
+
+    // Primary returns 503 for every request.
+    mount_unavailable_rpc(&primary).await;
+    // Fallback returns healthy data.
+    mount_healthy_rpc(&fallback, contract_id, 5_600_000).await;
+
+    let mut cmd = Command::cargo_bin("sentinel").unwrap();
+    cmd.args([
+        "scan",
+        &contract_strkey,
+        "--rpc-url",
+        &primary.uri(),
+        "--fallback-rpc-url",
+        &fallback.uri(),
+        "--format",
+        "json",
+        // Disable retries so the 503 on the primary is immediately treated as a
+        // failure, preventing the test from taking too long.
+        "--rpc-max-retries",
+        "0",
+    ]);
+
+    cmd.assert()
+        .code(0)
+        .stdout(predicate::str::contains("\"status\": \"ok\""));
+
+    // The primary must have been attempted.
+    assert!(
+        !primary.received_requests().await.unwrap().is_empty(),
+        "Primary RPC was not contacted"
+    );
+    // The fallback must also have been used.
+    assert!(
+        !fallback.received_requests().await.unwrap().is_empty(),
+        "Fallback RPC was not contacted"
+    );
+}
+
+// Test FB: Connection failure on primary → fallback succeeds.
+//
+// We simulate a connection failure by pointing the primary at a port where
+// nothing is listening. This is distinct from an HTTP 503: the TCP connection
+// itself is refused.
+#[tokio::test]
+async fn test_fallback_rpc_primary_connection_refused_fallback_succeeds() {
+    let fallback = MockServer::start().await;
+    let contract_id = [21u8; 32];
+    let contract_strkey = stellar_strkey::Contract(contract_id).to_string();
+    mount_healthy_rpc(&fallback, contract_id, 5_600_000).await;
+
+    // Port 1 is effectively unreachable on loopback without root privileges,
+    // giving us a quick connection-refused failure.
+    let mut cmd = Command::cargo_bin("sentinel").unwrap();
+    cmd.args([
+        "scan",
+        &contract_strkey,
+        "--rpc-url",
+        "http://127.0.0.1:1",
+        "--fallback-rpc-url",
+        &fallback.uri(),
+        "--format",
+        "json",
+        "--rpc-max-retries",
+        "0",
+    ]);
+
+    cmd.assert()
+        .code(0)
+        .stdout(predicate::str::contains("\"status\": \"ok\""));
+    assert!(
+        !fallback.received_requests().await.unwrap().is_empty(),
+        "Fallback RPC was not contacted after primary connection failure"
+    );
+}
+
+// Test FC: Multiple fallbacks — first fallback also fails, second succeeds.
+#[tokio::test]
+async fn test_fallback_rpc_multiple_fallbacks_second_succeeds() {
+    let primary = MockServer::start().await;
+    let fallback1 = MockServer::start().await;
+    let fallback2 = MockServer::start().await;
+    let contract_id = [22u8; 32];
+    let contract_strkey = stellar_strkey::Contract(contract_id).to_string();
+
+    mount_unavailable_rpc(&primary).await;
+    mount_unavailable_rpc(&fallback1).await;
+    mount_healthy_rpc(&fallback2, contract_id, 5_600_000).await;
+
+    let mut cmd = Command::cargo_bin("sentinel").unwrap();
+    cmd.args([
+        "scan",
+        &contract_strkey,
+        "--rpc-url",
+        &primary.uri(),
+        "--fallback-rpc-url",
+        &fallback1.uri(),
+        "--fallback-rpc-url",
+        &fallback2.uri(),
+        "--format",
+        "json",
+        "--rpc-max-retries",
+        "0",
+    ]);
+
+    cmd.assert()
+        .code(0)
+        .stdout(predicate::str::contains("\"status\": \"ok\""));
+
+    assert!(
+        !primary.received_requests().await.unwrap().is_empty(),
+        "Primary was not attempted"
+    );
+    assert!(
+        !fallback1.received_requests().await.unwrap().is_empty(),
+        "First fallback was not attempted"
+    );
+    assert!(
+        !fallback2.received_requests().await.unwrap().is_empty(),
+        "Second fallback was not contacted"
+    );
+}
+
+// Test FD: Multiple --fallback-rpc-url arguments are accepted by the CLI.
+#[tokio::test]
+async fn test_fallback_rpc_multiple_urls_accepted_by_cli() {
+    let primary = MockServer::start().await;
+    let fallback1 = MockServer::start().await;
+    let fallback2 = MockServer::start().await;
+    let contract_id = [23u8; 32];
+    let contract_strkey = stellar_strkey::Contract(contract_id).to_string();
+
+    // Primary is healthy — command should succeed without touching fallbacks.
+    mount_healthy_rpc(&primary, contract_id, 5_600_000).await;
+
+    let mut cmd = Command::cargo_bin("sentinel").unwrap();
+    cmd.args([
+        "scan",
+        &contract_strkey,
+        "--rpc-url",
+        &primary.uri(),
+        "--fallback-rpc-url",
+        &fallback1.uri(),
+        "--fallback-rpc-url",
+        &fallback2.uri(),
+        "--format",
+        "json",
+    ]);
+
+    cmd.assert().code(0);
+
+    // With a healthy primary the fallbacks should not receive requests.
+    assert_eq!(
+        fallback1.received_requests().await.unwrap().len(),
+        0,
+        "Fallback1 should not be used when primary is healthy"
+    );
+    assert_eq!(
+        fallback2.received_requests().await.unwrap().len(),
+        0,
+        "Fallback2 should not be used when primary is healthy"
+    );
+}
+
+// Test FE: Invalid fallback URL is rejected before any network request.
+#[test]
+fn test_fallback_rpc_invalid_url_rejected_before_network() {
+    let contract_strkey = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+    let mut cmd = Command::cargo_bin("sentinel").unwrap();
+    cmd.args([
+        "scan",
+        contract_strkey,
+        "--rpc-url",
+        "https://soroban-testnet.stellar.org",
+        "--fallback-rpc-url",
+        "file:///etc/passwd",
+    ]);
+
+    cmd.assert()
+        .code(10)
+        .stderr(predicate::str::contains("fallback-rpc-url"))
+        .stderr(predicate::str::contains("file:///etc/passwd"));
+}
+
+// Test FF: Malformed fallback URL also rejected before any network request.
+#[test]
+fn test_fallback_rpc_malformed_url_rejected_before_network() {
+    let contract_strkey = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+    let mut cmd = Command::cargo_bin("sentinel").unwrap();
+    cmd.args([
+        "scan",
+        contract_strkey,
+        "--rpc-url",
+        "https://soroban-testnet.stellar.org",
+        "--fallback-rpc-url",
+        "not_a_url",
+    ]);
+
+    cmd.assert()
+        .code(10)
+        .stderr(predicate::str::contains("fallback-rpc-url"));
+}
+
+// Test FG: No fallback configured → single-endpoint path still works.
+#[tokio::test]
+async fn test_no_fallback_single_endpoint_path_unchanged() {
+    let server = MockServer::start().await;
+    let contract_id = [24u8; 32];
+    let contract_strkey = stellar_strkey::Contract(contract_id).to_string();
+    mount_healthy_rpc(&server, contract_id, 5_600_000).await;
+
+    let mut cmd = Command::cargo_bin("sentinel").unwrap();
+    cmd.args([
+        "scan",
+        &contract_strkey,
+        "--rpc-url",
+        &server.uri(),
+        "--format",
+        "json",
+    ]);
+
+    cmd.assert()
+        .code(0)
+        .stdout(predicate::str::contains("\"status\": \"ok\""));
+}
