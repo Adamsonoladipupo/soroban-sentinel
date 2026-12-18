@@ -538,6 +538,29 @@ pub struct RestoreArgs {
     /// Custom Soroban RPC endpoint URL
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
+
+    /// Maximum total fee in stroops; required when --submit is used.
+    #[arg(long, value_name = "STROOPS")]
+    pub max_fee: Option<u64>,
+
+    /// Sign and submit the restoration transaction to the network.
+    ///
+    /// Requires the SENTINEL_SECRET_KEY environment variable and --max-fee.
+    /// Before submitting, the multisig pre-flight guard verifies that the
+    /// signing key carries sufficient weight to satisfy the account's medium
+    /// threshold.
+    #[arg(long)]
+    pub submit: bool,
+
+    /// Skip the multisig pre-flight safety check.
+    ///
+    /// By default, before submitting a transaction the CLI verifies that the
+    /// signing key's weight meets the source account's medium threshold.
+    /// Supply this flag to bypass that check and allow the existing signing
+    /// and submission flow to proceed regardless.  Has no effect when
+    /// --submit is omitted (warnings are still emitted in XDR/build mode).
+    #[arg(long = "skip-multisig-check")]
+    pub skip_multisig_check: bool,
 }
 
 /// Command-line arguments for a one-shot manifest check.
@@ -709,6 +732,16 @@ pub struct BumpArgs {
     /// Network passphrase required when a custom RPC URL is used.
     #[arg(long, value_name = "PASSPHRASE")]
     pub network_passphrase: Option<String>,
+
+    /// Skip the multisig pre-flight safety check.
+    ///
+    /// By default, before submitting a transaction the CLI verifies that the
+    /// signing key's weight meets the source account's medium threshold.
+    /// Supply this flag to bypass that check and allow the existing signing
+    /// and submission flow to proceed regardless.  Has no effect when
+    /// --submit is omitted (warnings are still emitted in XDR/build mode).
+    #[arg(long = "skip-multisig-check")]
+    pub skip_multisig_check: bool,
 }
 
 /// Command-line arguments for `sentinel network`.
@@ -878,6 +911,9 @@ mod tests {
                 assert_eq!(restore.network, "testnet");
                 assert_eq!(restore.format, "text");
                 assert!(restore.rpc_url.is_none());
+                assert!(!restore.submit);
+                assert!(restore.max_fee.is_none());
+                assert!(!restore.skip_multisig_check);
             }
             _ => panic!("expected restore command"),
         }
@@ -900,6 +936,7 @@ mod tests {
             "mainnet",
             "--format",
             "json",
+            "--skip-multisig-check",
         ]);
         match custom.command {
             Commands::Restore(restore) => {
@@ -909,6 +946,70 @@ mod tests {
                 assert_eq!(restore.base_fee, 200);
                 assert_eq!(restore.network, "mainnet");
                 assert_eq!(restore.format, "json");
+                assert!(restore.skip_multisig_check);
+            }
+            _ => panic!("expected restore command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_bump_skip_multisig_check() {
+        let contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        let source = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+        let defaults = Cli::parse_from([
+            "sentinel",
+            "bump",
+            contract,
+            "--extend-to",
+            "100000",
+            "--source-account",
+            source,
+        ]);
+        match defaults.command {
+            Commands::Bump(bump) => {
+                assert!(!bump.skip_multisig_check);
+                assert!(!bump.submit);
+            }
+            _ => panic!("expected bump command"),
+        }
+
+        let with_flag = Cli::parse_from([
+            "sentinel",
+            "bump",
+            contract,
+            "--extend-to",
+            "100000",
+            "--source-account",
+            source,
+            "--skip-multisig-check",
+        ]);
+        match with_flag.command {
+            Commands::Bump(bump) => {
+                assert!(bump.skip_multisig_check);
+            }
+            _ => panic!("expected bump command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_restore_submit_and_max_fee() {
+        let contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        let source = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+        let args = Cli::parse_from([
+            "sentinel",
+            "restore",
+            contract,
+            "--source-account",
+            source,
+            "--submit",
+            "--max-fee",
+            "5000000",
+        ]);
+        match args.command {
+            Commands::Restore(restore) => {
+                assert!(restore.submit);
+                assert_eq!(restore.max_fee, Some(5_000_000));
+                assert!(!restore.skip_multisig_check);
             }
             _ => panic!("expected restore command"),
         }

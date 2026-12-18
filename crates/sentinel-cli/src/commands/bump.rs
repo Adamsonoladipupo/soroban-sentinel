@@ -9,6 +9,7 @@ use stellar_xdr::curr::{
 
 use crate::args::{BumpArgs, BundleArgs};
 use crate::commands::bundle::run_bundle_inner;
+use crate::commands::multisig_preflight::{guard_submit, warn_build_mode};
 use crate::commands::scan::{resolve_rpc_url, EXIT_INVALID_ARGS, EXIT_RPC_FAILURE};
 
 pub async fn run_bump(args: BumpArgs) -> i32 {
@@ -120,6 +121,25 @@ pub async fn run_bump(args: BumpArgs) -> i32 {
             let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
             seed.fill(0);
 
+            // Derive the public key string for the preflight check.
+            let signing_public = PublicKey::from_payload(&signing_key.verifying_key().to_bytes())
+                .expect("valid public key");
+            let signing_public_strkey = signing_public.to_string();
+
+            // ── Multisig pre-flight guard ──────────────────────────────────
+            // Check that the signing key carries sufficient weight to satisfy
+            // the source account's medium threshold before submitting.
+            if let Some(exit_code) = guard_submit(
+                &rpc_url,
+                &args.source_account,
+                &signing_public_strkey,
+                args.skip_multisig_check,
+            )
+            .await
+            {
+                return exit_code;
+            }
+
             for transaction in &output.transactions {
                 let mut envelope = TransactionEnvelope::from_xdr_base64(
                     &transaction.transaction_xdr_base64,
@@ -128,9 +148,7 @@ pub async fn run_bump(args: BumpArgs) -> i32 {
                 .expect("bundle output must contain valid envelope XDR");
                 let message = format!("{}{}", passphrase, transaction.transaction_xdr_base64);
                 let signature = signing_key.sign(message.as_bytes());
-                let public = PublicKey::from_payload(&signing_key.verifying_key().to_bytes())
-                    .expect("valid public key");
-                let hint = public.0[28..]
+                let hint = signing_public.0[28..]
                     .try_into()
                     .expect("32-byte public key hint slice");
 
@@ -185,6 +203,20 @@ pub async fn run_bump(args: BumpArgs) -> i32 {
                 }
             }
         }
+    }
+
+    // ── Multisig warning in XDR/build mode ────────────────────────────────
+    // When not submitting, still inspect the account and warn if cosigners
+    // are needed.  This is best-effort: failure to fetch the account is
+    // reported as a non-fatal warning.
+    if !args.submit {
+        warn_build_mode(
+            &rpc_url,
+            &args.source_account,
+            &args.source_account,
+            args.skip_multisig_check,
+        )
+        .await;
     }
 
     let envelopes = if args.submit {

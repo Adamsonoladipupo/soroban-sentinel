@@ -2,12 +2,15 @@
 //!
 //! Detects archived persistent/contract-instance keys, builds a CAP-0046
 //! `RestoreFootprintOp`, simulates the resource fee, and emits an unsigned
-//! transaction plus ready-to-run `stellar contract restore` commands. No
-//! private keys are handled or used.
+//! transaction plus ready-to-run `stellar contract restore` commands. When
+//! `--submit` is supplied the command signs and submits the transaction; a
+//! multisig pre-flight guard verifies the signing key's weight against the
+//! source account's medium threshold before submission.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use ed25519_dalek::Signer;
 use sentinel_core::adapters::{
     derive_contract_instance_key, derive_persistent_key_from_scval, derive_persistent_symbol_key,
     derive_persistent_xdr_key, parse_contract_id, parse_key_expr, validate_rpc_url,
@@ -17,15 +20,16 @@ use sentinel_core::domain::plan_restore_footprint;
 use sentinel_core::error::SentinelError;
 use sentinel_core::ports::{LedgerReader, RawLedgerEntry};
 use serde::{Deserialize, Serialize};
-use stellar_strkey::ed25519::PublicKey as AccountStrkey;
+use stellar_strkey::ed25519::{PrivateKey, PublicKey as AccountStrkey};
 use stellar_xdr::curr::{
-    ExtensionPoint, LedgerFootprint, LedgerKey, Limits, Memo, MuxedAccount, Operation,
-    OperationBody, Preconditions, ReadXdr, ScVal, SequenceNumber, SorobanResources,
-    SorobanTransactionData, Transaction, TransactionEnvelope, TransactionExt,
-    TransactionV1Envelope, Uint256, VecM, WriteXdr,
+    DecoratedSignature, ExtensionPoint, LedgerFootprint, LedgerKey, Limits, Memo, MuxedAccount,
+    Operation, OperationBody, Preconditions, ReadXdr, ScVal, SequenceNumber, Signature,
+    SignatureHint, SorobanResources, SorobanTransactionData, Transaction, TransactionEnvelope,
+    TransactionExt, TransactionV1Envelope, Uint256, VecM, WriteXdr,
 };
 
 use crate::args::RestoreArgs;
+use crate::commands::multisig_preflight::{guard_submit, warn_build_mode};
 use crate::commands::scan::{resolve_rpc_url, EXIT_INVALID_ARGS, EXIT_RPC_FAILURE};
 
 #[derive(Debug)]
@@ -116,8 +120,183 @@ struct RestoreOutput {
 /// Executes the restore command and returns the CLI exit code.
 pub async fn run_restore(args: RestoreArgs) -> i32 {
     let format = args.format.clone();
+    let submit = args.submit;
+    let skip_multisig_check = args.skip_multisig_check;
+
+    // Validate submit prerequisites before any RPC calls.
+    if submit && args.max_fee.is_none() {
+        eprintln!("Error: --max-fee is required with --submit");
+        return EXIT_INVALID_ARGS;
+    }
+    if submit && args.source_account.is_none() {
+        eprintln!("Error: --source-account is required with --submit");
+        return EXIT_INVALID_ARGS;
+    }
+
+    // Resolve the RPC URL early so we can pass it to the preflight guard.
+    let rpc_url = match resolve_rpc_url(&args.network, args.rpc_url.as_deref()) {
+        Ok(url) => url,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+
     match run_restore_inner(args).await {
-        Ok(output) => {
+        Ok((output, passphrase)) => {
+            if submit {
+                // ── Signing key validation ────────────────────────────────
+                let secret = match std::env::var("SENTINEL_SECRET_KEY") {
+                    Ok(s) => s,
+                    Err(_) => {
+                        eprintln!("Error: SENTINEL_SECRET_KEY is required with --submit");
+                        return EXIT_INVALID_ARGS;
+                    }
+                };
+                let private = match PrivateKey::from_string(&secret) {
+                    Ok(key) => key,
+                    Err(_) => {
+                        eprintln!("Error: SENTINEL_SECRET_KEY is not a valid Stellar secret key");
+                        return EXIT_INVALID_ARGS;
+                    }
+                };
+                let mut seed = private.0;
+                let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+                seed.fill(0);
+
+                let signing_public =
+                    AccountStrkey::from_payload(&signing_key.verifying_key().to_bytes())
+                        .expect("valid public key");
+                let signing_public_strkey = signing_public.to_string();
+
+                // ── Multisig pre-flight guard ─────────────────────────────
+                // Verify the signing key carries sufficient weight to satisfy
+                // the source account's medium threshold before submitting.
+                if let Some(exit_code) = guard_submit(
+                    &rpc_url,
+                    &output.source_account,
+                    &signing_public_strkey,
+                    skip_multisig_check,
+                )
+                .await
+                {
+                    return exit_code;
+                }
+
+                // ── Sign the transaction ──────────────────────────────────
+                let envelope = match TransactionEnvelope::from_xdr_base64(
+                    &output.transaction_xdr_base64,
+                    Limits::none(),
+                ) {
+                    Ok(env) => env,
+                    Err(err) => {
+                        eprintln!("Error: failed to decode transaction XDR for signing: {err}");
+                        return EXIT_RPC_FAILURE;
+                    }
+                };
+
+                let passphrase_str = passphrase.unwrap_or_default();
+                let message = format!("{}{}", passphrase_str, output.transaction_xdr_base64);
+                let signature = signing_key.sign(message.as_bytes());
+                let hint: [u8; 4] = signing_public.0[28..]
+                    .try_into()
+                    .expect("32-byte public key hint slice");
+
+                let signed_envelope = match envelope {
+                    TransactionEnvelope::Tx(mut v1) => {
+                        let mut sigs = v1.signatures.to_vec();
+                        sigs.push(DecoratedSignature {
+                            hint: SignatureHint(hint),
+                            signature: Signature(
+                                signature
+                                    .to_bytes()
+                                    .to_vec()
+                                    .try_into()
+                                    .expect("64-byte signature"),
+                            ),
+                        });
+                        v1.signatures = VecM::try_from(sigs).expect("valid signature list");
+                        TransactionEnvelope::Tx(v1)
+                    }
+                    other => other,
+                };
+                let signed_xdr = match signed_envelope.to_xdr_base64(Limits::none()) {
+                    Ok(xdr) => xdr,
+                    Err(err) => {
+                        eprintln!("Error: failed to encode signed envelope: {err}");
+                        return EXIT_RPC_FAILURE;
+                    }
+                };
+
+                // ── Submit the transaction ────────────────────────────────
+                let http_client = match reqwest::Client::builder()
+                    .timeout(Duration::from_secs(30))
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        eprintln!("Error: failed to create RPC client: {err}");
+                        return EXIT_RPC_FAILURE;
+                    }
+                };
+
+                let response = http_client
+                    .post(&rpc_url)
+                    .json(&serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "sendTransaction",
+                        "params": {"transaction": signed_xdr}
+                    }))
+                    .send()
+                    .await;
+
+                match response {
+                    Ok(resp) if resp.status().is_success() => {
+                        let value = resp.json::<serde_json::Value>().await.unwrap_or_default();
+                        if value.get("error").is_some() {
+                            eprintln!("Error: sendTransaction failed: {}", value["error"]);
+                            return EXIT_RPC_FAILURE;
+                        }
+                    }
+                    Ok(resp) => {
+                        eprintln!("Error: sendTransaction HTTP {}", resp.status());
+                        return EXIT_RPC_FAILURE;
+                    }
+                    Err(err) => {
+                        eprintln!("Error: sendTransaction request failed: {err}");
+                        return EXIT_RPC_FAILURE;
+                    }
+                }
+
+                // Print submitted output.
+                let rendered = if format == "json" {
+                    match serde_json::to_string_pretty(&output) {
+                        Ok(json) => json,
+                        Err(error) => {
+                            eprintln!("Error: failed to encode restore output: {error}");
+                            return EXIT_RPC_FAILURE;
+                        }
+                    }
+                } else {
+                    render_text(&output)
+                };
+                println!("{rendered}");
+                return 0;
+            }
+
+            // ── XDR / build mode ─────────────────────────────────────────
+            // Inspect the account and warn if cosigners are needed.
+            // Use the source account itself as the assumed signer since no
+            // secret key is available in build mode.
+            warn_build_mode(
+                &rpc_url,
+                &output.source_account,
+                &output.source_account,
+                skip_multisig_check,
+            )
+            .await;
+
             let rendered = if format == "json" {
                 match serde_json::to_string_pretty(&output) {
                     Ok(json) => json,
@@ -129,7 +308,7 @@ pub async fn run_restore(args: RestoreArgs) -> i32 {
             } else {
                 render_text(&output)
             };
-            println!("{}", rendered);
+            println!("{rendered}");
             0
         }
         Err(RestoreCommandError::Invalid(message)) => {
@@ -143,7 +322,10 @@ pub async fn run_restore(args: RestoreArgs) -> i32 {
     }
 }
 
-async fn run_restore_inner(args: RestoreArgs) -> Result<RestoreOutput, RestoreCommandError> {
+/// Returns `(RestoreOutput, Option<network_passphrase>)`.
+async fn run_restore_inner(
+    args: RestoreArgs,
+) -> Result<(RestoreOutput, Option<String>), RestoreCommandError> {
     if args.base_fee == 0 {
         return Err(RestoreCommandError::Invalid(
             "--base-fee must be greater than 0".to_string(),
@@ -153,6 +335,14 @@ async fn run_restore_inner(args: RestoreArgs) -> Result<RestoreOutput, RestoreCo
     let rpc_url = resolve_rpc_url(&args.network, args.rpc_url.as_deref())
         .map_err(RestoreCommandError::Invalid)?;
     validate_rpc_url(&rpc_url)?;
+
+    let passphrase: Option<String> = match args.network.as_str() {
+        "testnet" => Some("Test SDF Network ; September 2015".to_string()),
+        "mainnet" => Some("Public Global Stellar Network ; September 2015".to_string()),
+        "futurenet" => Some("Test SDF Future Network ; October 2022".to_string()),
+        "local" => Some("Standalone Network ; February 2017".to_string()),
+        _ => None,
+    };
 
     let contract_id = parse_contract_id(&args.contract_id)?;
     let source_key = match args.source_account.as_deref() {
@@ -165,6 +355,8 @@ async fn run_restore_inner(args: RestoreArgs) -> Result<RestoreOutput, RestoreCo
         .source_account
         .clone()
         .unwrap_or_else(|| source_key.to_string());
+
+    let max_fee = args.max_fee;
 
     let mut targets = derive_targets(&args, &contract_id)?;
     let mut seen = HashSet::with_capacity(targets.len());
@@ -243,6 +435,18 @@ async fn run_restore_inner(args: RestoreArgs) -> Result<RestoreOutput, RestoreCo
         .ok_or_else(|| {
             RestoreCommandError::Invalid("simulated transaction fee overflow".to_string())
         })?;
+
+    // Apply max_fee cap when submitting.
+    if args.submit {
+        if let Some(max) = max_fee {
+            if total_fee > max {
+                return Err(RestoreCommandError::Invalid(format!(
+                    "simulated fee {total_fee} exceeds --max-fee {max}"
+                )));
+            }
+        }
+    }
+
     let transaction_fee = u32::try_from(total_fee).map_err(|_| {
         RestoreCommandError::Invalid(format!(
             "simulated transaction fee {} exceeds the XDR u32 fee limit",
@@ -293,23 +497,26 @@ async fn run_restore_inner(args: RestoreArgs) -> Result<RestoreOutput, RestoreCo
         })
         .collect();
 
-    Ok(RestoreOutput {
-        contract_id: args.contract_id.clone(),
-        network: args.network.clone(),
-        latest_ledger: latest.sequence,
-        source_account,
-        signed: false,
-        archived_keys: archived_targets
-            .iter()
-            .map(|target| target.ledger_key_xdr.clone())
-            .collect(),
-        resource_fee_stroops: resource_fee,
-        base_fee_stroops: args.base_fee,
-        total_fee_stroops: total_fee,
-        footprint_xdr_base64: footprint_xdr,
-        transaction_xdr_base64: transaction_xdr,
-        stellar_commands,
-    })
+    Ok((
+        RestoreOutput {
+            contract_id: args.contract_id.clone(),
+            network: args.network.clone(),
+            latest_ledger: latest.sequence,
+            source_account,
+            signed: false,
+            archived_keys: archived_targets
+                .iter()
+                .map(|target| target.ledger_key_xdr.clone())
+                .collect(),
+            resource_fee_stroops: resource_fee,
+            base_fee_stroops: args.base_fee,
+            total_fee_stroops: total_fee,
+            footprint_xdr_base64: footprint_xdr,
+            transaction_xdr_base64: transaction_xdr,
+            stellar_commands,
+        },
+        passphrase,
+    ))
 }
 
 fn derive_targets(

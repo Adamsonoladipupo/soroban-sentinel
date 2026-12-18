@@ -10,6 +10,7 @@ pub mod diff_networks;
 pub mod forecast;
 pub mod init;
 pub mod keys;
+pub mod multisig_preflight;
 pub mod network;
 pub mod restore;
 pub mod scan;
