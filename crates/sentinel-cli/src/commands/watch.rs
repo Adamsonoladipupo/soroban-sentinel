@@ -1,14 +1,9 @@
 use std::{collections::HashMap, time::Duration};
 
-use sentinel_core::{AlertMinLevel, RiskLevel, StorageEntry, TTLReport};
-
-use sentinel_core::{AlertKind, AlertMinLevel, AlertNotifier};
+use sentinel_core::{AlertKind, AlertMinLevel, AlertNotifier, RiskLevel, StorageEntry, TTLReport};
 use zeroize::Zeroizing;
 
 use crate::{
-    alerts::{
-        incident::{IncidentDispatcher, Provider},
-        webhook_auth::{build_notifier, WebhookAuthConfig, WebhookSigner},
     adapters::{
         alert_mattermost::MattermostAlertDispatcher,
         alert_teams::TeamsAlertDispatcher,
@@ -19,13 +14,13 @@ use crate::{
     alerts::{
         datadog::{DatadogAdapter, DatadogSite},
         incident::{dedup_key, IncidentDispatcher, Provider},
+        webhook_auth::{build_notifier, WebhookAuthConfig, WebhookSigner},
     },
     args::WatchArgs,
     commands::{scan::prepare_scan, EXIT_INVALID_ARGS},
     formatters::{render_json, render_text_with_options},
 };
 
-pub async fn run_watch(mut args: WatchArgs) -> i32 {
 /// Builds a configured [`MattermostAlertDispatcher`] when `--alert-mattermost` is supplied.
 pub fn build_mattermost_dispatcher(
     args: &WatchArgs,
@@ -135,7 +130,7 @@ pub async fn dispatch_telegram_report(
     }
 }
 
-pub async fn run_watch(args: WatchArgs) -> i32 {
+pub async fn run_watch(mut args: WatchArgs) -> i32 {
     if args.scan.baseline.is_some() || args.scan.fail_on_regression {
         eprintln!("Error: baseline comparison is available with sentinel scan");
         return EXIT_INVALID_ARGS;
@@ -222,19 +217,6 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
             Ok(n) => Some(n),
             Err(error) => {
                 eprintln!("Error: {error}");
-    // Build the optional Datadog adapter when credentials are provided.
-    let mut datadog: Option<DatadogAdapter> = if let Some(api_key) = args.datadog_api_key {
-        let site = match DatadogSite::parse(&args.datadog_site) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("Error: {e}");
-                return EXIT_INVALID_ARGS;
-            }
-        };
-        match DatadogAdapter::new(api_key, &site) {
-            Ok(adapter) => Some(adapter),
-            Err(_) => {
-                eprintln!("Error: could not initialize Datadog HTTP client");
                 return EXIT_INVALID_ARGS;
             }
         }
@@ -258,6 +240,27 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
             return EXIT_INVALID_ARGS;
         }
     };
+
+    // Build the optional Datadog adapter when credentials are provided.
+    let mut datadog: Option<DatadogAdapter> = if let Some(api_key) = args.datadog_api_key {
+        let site = match DatadogSite::parse(&args.datadog_site) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return EXIT_INVALID_ARGS;
+            }
+        };
+        match DatadogAdapter::new(api_key, &site) {
+            Ok(adapter) => Some(adapter),
+            Err(_) => {
+                eprintln!("Error: could not initialize Datadog HTTP client");
+                return EXIT_INVALID_ARGS;
+            }
+        }
+    } else {
+        None
+    };
+
     let telegram_dispatcher =
         match init_telegram_dispatcher(args.telegram_bot_token, args.telegram_chat_id) {
             Ok(dispatcher) => dispatcher,
@@ -289,6 +292,8 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                     if let Err(_error) = notifier.notify(&report, alert_kind, alert_min_level).await
                     {
                         eprintln!("Warning: alert delivery failed");
+                    }
+                }
                 if let Some(dd) = datadog.as_mut() {
                     if let Err(error) = dd.observe(&report).await {
                         eprintln!("Datadog notification failed: {error}");
