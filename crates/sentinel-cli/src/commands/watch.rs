@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
+
+use sentinel_core::{AlertMinLevel, RiskLevel, StorageEntry, TTLReport};
 
 use sentinel_core::{AlertKind, AlertMinLevel, AlertNotifier};
 use zeroize::Zeroizing;
@@ -33,6 +35,25 @@ pub async fn run_watch(mut args: WatchArgs) -> i32 {
             eprintln!("Error: {error}");
             return EXIT_INVALID_ARGS;
         }
+    };
+    let mattermost_dispatcher = match build_mattermost_dispatcher(&args) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+
+    let mut teams = if let Some(webhook_url) = args.alert_teams.as_deref() {
+        match TeamsAlertDispatcher::new(webhook_url) {
+            Ok(dispatcher) => Some(dispatcher),
+            Err(error) => {
+                eprintln!("Error: {error}");
+                return EXIT_INVALID_ARGS;
+            }
+        }
+    } else {
+        None
     };
 
     let providers = [
