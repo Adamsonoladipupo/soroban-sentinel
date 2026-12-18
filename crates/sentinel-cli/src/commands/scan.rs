@@ -8,13 +8,16 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use sentinel_core::adapters::{validate_rpc_url, SorobanRpcClient};
+use sentinel_core::adapters::{
+    validate_rpc_url, CircuitBreakerConfig, CircuitBreakerReader, SorobanRpcClient,
+};
 use sentinel_core::domain::compare::{compare_reports, BaselineSnapshot, MAX_BASELINE_FILE_BYTES};
 use sentinel_core::domain::{
     build_recommendation_plan, shell_quote, validate_sample_window, RecommendationAction,
     RiskLevel, ThresholdConfig, DEFAULT_CRITICAL_LEDGERS,
 };
 use sentinel_core::error::SentinelError;
+use sentinel_core::ports::reader::LedgerReader;
 use sentinel_core::usecases::{fetch_network_limits, ScanContractUseCase, ScanRequest, TTLReport};
 use sentinel_core::{AlertKind, AlertMinLevel, AlertNotifier, WebhookAlertNotifier};
 
@@ -133,10 +136,46 @@ pub fn load_and_validate_baseline(
     Ok(snapshot)
 }
 
+/// Validates and builds a circuit-breaker configuration from raw CLI values.
+///
+/// Returns `Err` with an actionable message when the values are invalid.
+pub fn validate_circuit_breaker_args(
+    threshold: Option<u32>,
+    cooldown: u64,
+) -> Result<Option<CircuitBreakerConfig>, String> {
+    let Some(threshold) = threshold else {
+        return Ok(None);
+    };
+    if threshold == 0 {
+        return Err("--circuit-breaker-threshold must be at least 1 (0 would open the circuit immediately on every request)".to_string());
+    }
+    if cooldown == 0 {
+        return Err("--circuit-breaker-cooldown must be at least 1 second when the circuit breaker is enabled".to_string());
+    }
+    Ok(Some(CircuitBreakerConfig::new(
+        threshold,
+        Duration::from_secs(cooldown),
+    )))
+}
+
+/// Constructs a boxed [`LedgerReader`] from a base [`SorobanRpcClient`], optionally
+/// wrapping it in a [`CircuitBreakerReader`] when a configuration is provided.
+///
+/// This is the single construction path shared by `scan`, `watch`, and `check`.
+pub fn build_rpc_reader(
+    client: SorobanRpcClient,
+    cb_config: Option<CircuitBreakerConfig>,
+) -> Box<dyn LedgerReader> {
+    match cb_config {
+        None => Box::new(client),
+        Some(config) => Box::new(CircuitBreakerReader::with_config(client, config)),
+    }
+}
+
 /// Executes the contract scan command and returns the appropriate UNIX exit code.
 pub(super) fn prepare_scan(
     args: &ScanArgs,
-) -> Result<(ScanContractUseCase<SorobanRpcClient>, ScanRequest), String> {
+) -> Result<(ScanContractUseCase<Box<dyn LedgerReader>>, ScanRequest), String> {
     if args
         .rpc_timeout
         .is_some_and(|timeout| !(1..=120).contains(&timeout))
@@ -161,6 +200,10 @@ pub(super) fn prepare_scan(
             args.ledger_seconds.unwrap_or_default()
         ));
     }
+    let cb_config = validate_circuit_breaker_args(
+        args.circuit_breaker_threshold,
+        args.circuit_breaker_cooldown,
+    )?;
     let url = resolve_rpc_url(&args.network, args.rpc_url.as_deref())?;
     let thresholds = resolve_threshold_config(args.threshold, args.critical_threshold)?;
     let mut client = SorobanRpcClient::new_with_timeout(
@@ -172,6 +215,7 @@ pub(super) fn prepare_scan(
         policy.max_retries = retries;
         client = client.with_retry_policy(policy);
     }
+    let reader = build_rpc_reader(client, cb_config);
     let request = ScanRequest::new(&args.contract_id)
         .with_network(&args.network)
         .with_threshold_config(thresholds)
@@ -179,7 +223,7 @@ pub(super) fn prepare_scan(
         .with_persistent_xdr_keys(args.key_xdr.clone())
         .with_persistent_key_exprs(args.key_expr.clone())
         .with_ledger_seconds(args.ledger_seconds);
-    Ok((ScanContractUseCase::new(client), request))
+    Ok((ScanContractUseCase::new(reader), request))
 }
 
 /// Verifies that `--output` points to a writable file location without
@@ -440,6 +484,18 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
         return EXIT_INVALID_ARGS;
     }
 
+    // Validate circuit-breaker arguments before making any RPC calls.
+    let cb_config = match validate_circuit_breaker_args(
+        args.circuit_breaker_threshold,
+        args.circuit_breaker_cooldown,
+    ) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("Error: {}", err);
+            return EXIT_INVALID_ARGS;
+        }
+    };
+
     let baseline_snapshot = if let Some(ref path) = args.baseline {
         match load_and_validate_baseline(path, &args.contract_id, &args.network) {
             Ok(s) => Some(s),
@@ -514,7 +570,8 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
             rpc_client = rpc_client.with_retry_policy(policy);
         }
         let network_reader = rpc_client.clone();
-        match ScanContractUseCase::new(rpc_client).execute(request).await {
+        let reader = build_rpc_reader(rpc_client, cb_config);
+        match ScanContractUseCase::new(reader).execute(request).await {
             Ok(report) => (report, Some(network_reader), rpc_url),
             Err(err) => {
                 eprintln!("Error: {err}");
@@ -525,7 +582,8 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
                     | SentinelError::InvalidRpcUrl(_) => EXIT_INVALID_ARGS,
                     SentinelError::RpcConnectionTimeout(_)
                     | SentinelError::RpcResponseError { .. }
-                    | SentinelError::SerializationError(_) => EXIT_RPC_FAILURE,
+                    | SentinelError::SerializationError(_)
+                    | SentinelError::CircuitBreakerOpen { .. } => EXIT_RPC_FAILURE,
                     _ => EXIT_INVALID_ARGS,
                 };
             }

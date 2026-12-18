@@ -100,6 +100,39 @@ pub trait LedgerReader: Send + Sync {
     }
 }
 
+/// Blanket implementation of [`LedgerReader`] for boxed dynamic readers.
+///
+/// This allows callers to erase the concrete reader type at the CLI boundary
+/// while still passing a `Box<dyn LedgerReader>` into generic use-cases that
+/// require `R: LedgerReader`.
+#[async_trait]
+impl LedgerReader for Box<dyn LedgerReader> {
+    async fn get_latest_ledger(&self) -> SentinelResult<LatestLedgerInfo> {
+        (**self).get_latest_ledger().await
+    }
+
+    async fn get_ledger_entries(
+        &self,
+        keys_xdr_base64: &[String],
+    ) -> SentinelResult<Vec<RawLedgerEntry>> {
+        (**self).get_ledger_entries(keys_xdr_base64).await
+    }
+
+    async fn get_ledger_close_velocity(&self, latest_ledger: u32) -> SentinelResult<Option<f64>> {
+        (**self).get_ledger_close_velocity(latest_ledger).await
+    }
+
+    async fn get_ledger_close_samples(
+        &self,
+        latest_ledger: u32,
+        sample_window: u32,
+    ) -> SentinelResult<Option<Vec<LedgerCloseSample>>> {
+        (**self)
+            .get_ledger_close_samples(latest_ledger, sample_window)
+            .await
+    }
+}
+
 /// Health fields reported by Soroban RPC.
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -82,6 +82,16 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                 eprintln!("Error: {error}");
                 return EXIT_INVALID_ARGS;
             }
+            Err(sentinel_core::SentinelError::CircuitBreakerOpen { cooldown_secs }) => {
+                // The circuit breaker is open: too many consecutive RPC failures have
+                // been recorded. Do not issue another request; just log and wait out
+                // the configured iteration interval before attempting a half-open probe.
+                eprintln!(
+                    "Watch: RPC requests are temporarily paused — the circuit breaker is open \
+                     after repeated failures. The next probe is permitted after the \
+                     {cooldown_secs}s cooldown."
+                );
+            }
             Err(error) => eprintln!("Watch scan failed: {error}"),
         }
         tokio::time::sleep(Duration::from_secs(args.interval)).await;

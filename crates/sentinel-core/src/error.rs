@@ -55,6 +55,13 @@ pub enum SentinelError {
 
     #[error("Unexpected network config setting variant: {0}")]
     UnexpectedNetworkConfigVariant(String),
+
+    /// The circuit breaker is currently open and RPC requests are paused.
+    ///
+    /// This occurs after `threshold` consecutive RPC failures. The circuit will
+    /// allow a probe after the configured cooldown has elapsed.
+    #[error("Circuit breaker open: RPC requests are paused after repeated failures. Retry permitted after the cooldown ({cooldown_secs}s).")]
+    CircuitBreakerOpen { cooldown_secs: u64 },
 }
 
 /// Convenience type alias for `Result<T, SentinelError>`.

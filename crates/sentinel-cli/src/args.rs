@@ -368,6 +368,25 @@ pub struct ScanArgs {
     /// Target maintenance horizon in days used by recommendations.
     #[arg(long, default_value_t = 30, value_name = "DAYS")]
     pub target_days: u32,
+
+    /// Number of consecutive RPC failures that trip the circuit breaker open.
+    ///
+    /// When omitted, circuit-breaker protection is disabled. When supplied,
+    /// the CLI wraps the RPC client in a circuit breaker that blocks additional
+    /// requests while the circuit is open and allows a probe after the cooldown.
+    #[arg(long = "circuit-breaker-threshold", value_name = "N")]
+    pub circuit_breaker_threshold: Option<u32>,
+
+    /// Seconds the circuit breaker stays open before allowing a half-open probe.
+    ///
+    /// Only meaningful when --circuit-breaker-threshold is set.
+    /// Defaults to 30 seconds.
+    #[arg(
+        long = "circuit-breaker-cooldown",
+        value_name = "SECS",
+        default_value_t = 30
+    )]
+    pub circuit_breaker_cooldown: u64,
 }
 
 /// Command-line arguments for the cost-matrix command.
@@ -536,6 +555,23 @@ pub struct StorageScanOptions {
     pub warning_threshold: u32,
     #[arg(long)]
     pub critical_threshold: Option<u32>,
+
+    /// Number of consecutive RPC failures that trip the circuit breaker open.
+    ///
+    /// When omitted, circuit-breaker protection is disabled.
+    #[arg(long = "circuit-breaker-threshold", value_name = "N")]
+    pub circuit_breaker_threshold: Option<u32>,
+
+    /// Seconds the circuit breaker stays open before allowing a half-open probe.
+    ///
+    /// Only meaningful when --circuit-breaker-threshold is set.
+    /// Defaults to 30 seconds.
+    #[arg(
+        long = "circuit-breaker-cooldown",
+        value_name = "SECS",
+        default_value_t = 30
+    )]
+    pub circuit_breaker_cooldown: u64,
 }
 
 #[derive(Args, Debug, Clone)]
