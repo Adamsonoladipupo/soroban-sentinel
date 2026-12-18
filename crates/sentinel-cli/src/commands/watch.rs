@@ -2,9 +2,6 @@ use std::{collections::HashMap, time::Duration};
 
 use sentinel_core::{AlertMinLevel, RiskLevel, StorageEntry, TTLReport};
 
-use sentinel_core::{AlertKind, AlertMinLevel, AlertNotifier};
-use zeroize::Zeroizing;
-
 use crate::{
     adapters::{
         alert_mattermost::MattermostAlertDispatcher,
@@ -174,21 +171,18 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
 
     let providers = [
         args.pagerduty_routing_key
-            .take()
             .map(|routing_key| Provider::PagerDuty {
                 endpoint: "https://events.pagerduty.com/v2/enqueue"
                     .parse()
                     .expect("valid PagerDuty URL"),
                 routing_key,
             }),
-        args.opsgenie_api_key
-            .take()
-            .map(|api_key| Provider::Opsgenie {
-                endpoint: "https://api.opsgenie.com/v2/alerts"
-                    .parse()
-                    .expect("valid Opsgenie URL"),
-                api_key,
-            }),
+        args.opsgenie_api_key.map(|api_key| Provider::Opsgenie {
+            endpoint: "https://api.opsgenie.com/v2/alerts"
+                .parse()
+                .expect("valid Opsgenie URL"),
+            api_key,
+        }),
     ];
     let mut dispatchers: Vec<_> = match providers
         .into_iter()
