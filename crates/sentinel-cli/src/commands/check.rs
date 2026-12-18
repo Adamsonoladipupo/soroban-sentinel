@@ -8,7 +8,8 @@ use serde::Serialize;
 
 use crate::args::CheckArgs;
 use crate::commands::{
-    EXIT_CRITICAL_OR_ARCHIVED, EXIT_INVALID_ARGS, EXIT_OK, EXIT_RPC_FAILURE, EXIT_WARN,
+    build_rpc_reader, validate_circuit_breaker_args, EXIT_CRITICAL_OR_ARCHIVED, EXIT_INVALID_ARGS,
+    EXIT_OK, EXIT_RPC_FAILURE, EXIT_WARN,
 };
 use crate::config::load_manifest;
 use crate::formatters::{render_text_with_options, JsonTTLReport};
@@ -64,6 +65,19 @@ pub async fn run_check(args: CheckArgs) -> i32 {
             return EXIT_INVALID_ARGS;
         }
     };
+
+    // Validate circuit-breaker arguments before loading the manifest.
+    let cb_config = match validate_circuit_breaker_args(
+        args.scan.circuit_breaker_threshold,
+        args.scan.circuit_breaker_cooldown,
+    ) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+
     let fleet = match load_manifest(&args.config, rpc_env.as_deref()) {
         Ok(fleet) => fleet,
         Err(error) => {
@@ -71,7 +85,8 @@ pub async fn run_check(args: CheckArgs) -> i32 {
             return EXIT_INVALID_ARGS;
         }
     };
-    let scan = ScanContractUseCase::new(SorobanRpcClient::new(fleet.rpc_url));
+    let reader = build_rpc_reader(SorobanRpcClient::new(fleet.rpc_url), cb_config);
+    let scan = ScanContractUseCase::new(reader);
     let json = args.format == "json";
     let mut overall = FleetReport {
         contracts: Vec::with_capacity(fleet.contracts.len()),
@@ -120,6 +135,12 @@ pub async fn run_check(args: CheckArgs) -> i32 {
                     }
                     SentinelError::SerializationError(_) => {
                         "RPC response could not be decoded".to_owned()
+                    }
+                    SentinelError::CircuitBreakerOpen { cooldown_secs } => {
+                        format!(
+                            "RPC requests are paused — circuit breaker is open after repeated \
+                             failures. Probe permitted after {cooldown_secs}s cooldown."
+                        )
                     }
                     _ => "Contract scan failed".to_owned(),
                 };
