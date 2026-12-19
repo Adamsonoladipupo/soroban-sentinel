@@ -94,10 +94,12 @@ async fn main() {
         Commands::KeyDiff(args) => commands::run_key_diff(args),
         Commands::Doctor(args) => commands::doctor::run_doctor(args).await,
         Commands::TraceRoute(args) => commands::trace_route::run_trace_route(args).await,
+        Commands::Events(args) => commands::events::run_events(args).await,
         Commands::Watch(args) => commands::watch::run_watch(*args).await,
         Commands::Forecast(args) => commands::run_forecast(args).await,
         Commands::EstimateGas(args) => commands::run_estimate_gas(args).await,
         Commands::Trend(args) => commands::run_trend(args),
+        Commands::Sac(args) => commands::run_sac(args).await,
     };
 
     // Flush buffered spans/metrics before exiting, since `process::exit`

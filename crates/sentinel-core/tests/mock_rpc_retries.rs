@@ -289,3 +289,96 @@ async fn test_request_timeout_fires_with_configured_value() {
         result
     );
 }
+
+use sentinel_core::adapters::{default_user_agent, RpcClientConfig};
+use std::sync::Mutex;
+
+#[tokio::test]
+async fn test_default_user_agent_sent() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"sequence": 1, "protocolVersion": 22}
+        })))
+        .mount(&mock_server)
+        .await;
+    let client = SorobanRpcClient::new(mock_server.uri());
+    client.get_latest_ledger().await.unwrap();
+    let requests = mock_server.received_requests().await.unwrap();
+    let ua = requests[0]
+        .headers
+        .get("user-agent")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(ua, default_user_agent());
+    assert!(ua.starts_with("soroban-sentinel/"));
+}
+
+#[tokio::test]
+async fn test_custom_config_headers_keepalive_pool_and_telemetry() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"sequence": 2, "protocolVersion": 22}
+        })))
+        .mount(&mock_server)
+        .await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
+    let config = RpcClientConfig {
+        timeout: Duration::from_secs(5),
+        user_agent: Some("my-daemon/1.0".to_string()),
+        extra_headers: vec![
+            ("x-api-key".to_string(), "secret-value".to_string()),
+            ("x-tenant".to_string(), "acme".to_string()),
+        ],
+        tcp_keepalive: Some(Duration::from_secs(30)),
+        http2_keep_alive_interval: Some(Duration::from_secs(15)),
+        http2_keep_alive_timeout: Some(Duration::from_secs(5)),
+        pool_idle_timeout: Some(Duration::from_secs(60)),
+        pool_max_idle_per_host: Some(4),
+        telemetry_hook: Some(Arc::new(move |t| {
+            seen_clone
+                .lock()
+                .unwrap()
+                .push((t.method.clone(), t.success));
+        })),
+    };
+    // Auth-like header values are redacted in Debug output.
+    assert!(!format!("{config:?}").contains("secret-value"));
+    let client = SorobanRpcClient::with_config(mock_server.uri(), config).unwrap();
+    // Two calls reuse the pooled client/connection configuration.
+    client.get_latest_ledger().await.unwrap();
+    client.get_latest_ledger().await.unwrap();
+    let requests = mock_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for req in &requests {
+        assert_eq!(req.headers.get("user-agent").unwrap(), "my-daemon/1.0");
+        assert_eq!(req.headers.get("x-api-key").unwrap(), "secret-value");
+        assert_eq!(req.headers.get("x-tenant").unwrap(), "acme");
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|(m, ok)| m == "getLatestLedger" && *ok));
+}
+
+#[test]
+fn test_invalid_header_config_rejected() {
+    let config = RpcClientConfig {
+        extra_headers: vec![("bad header name".to_string(), "x".to_string())],
+        ..Default::default()
+    };
+    let result = SorobanRpcClient::with_config("http://localhost:8000", config);
+    assert!(matches!(result, Err(SentinelError::SerializationError(_))));
+    let config = RpcClientConfig {
+        user_agent: Some("bad\nagent".to_string()),
+        ..Default::default()
+    };
+    let result = SorobanRpcClient::with_config("http://localhost:8000", config);
+    assert!(matches!(result, Err(SentinelError::SerializationError(_))));
+}

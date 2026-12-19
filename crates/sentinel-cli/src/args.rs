@@ -23,6 +23,8 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Inspect recent contract lifecycle events
+    Events(EventsArgs),
     /// Scan a contract and inspect storage entry TTL status and expiry risk
     Scan(Box<ScanArgs>),
     /// Model the expiration timeline of storage entries that will not be renewed
@@ -91,6 +93,32 @@ pub enum Commands {
 
     /// Analyze historical scan snapshots to project TTL decay and threshold crossings
     Trend(TrendArgs),
+
+    /// Inspect a Stellar Asset Contract's instance metadata, admin, and holder/allowance TTLs
+    Sac(SacArgs),
+}
+
+/// Command-line arguments for `sentinel sac`.
+#[derive(Args, Debug, Clone)]
+pub struct SacArgs {
+    /// Stellar Asset Contract address (C... Strkey format)
+    #[arg(value_name = "CONTRACT_ID")]
+    pub contract_id: String,
+    /// Holder address (G.../C...) whose balance entry TTL to inspect (repeatable)
+    #[arg(long = "holder", value_name = "ADDR")]
+    pub holder: Vec<String>,
+    /// Allowance pair FROM:SPENDER whose allowance entry TTL to inspect (repeatable)
+    #[arg(long = "allowance", value_name = "FROM:SPENDER")]
+    pub allowance: Vec<String>,
+    /// Target Stellar network: "testnet", "mainnet", "futurenet", or "local"
+    #[arg(long, default_value = "testnet", value_name = "NETWORK")]
+    pub network: String,
+    /// Custom Soroban RPC endpoint URL (overrides default network endpoint)
+    #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    /// Output format: text or json
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    pub format: String,
 }
 
 /// Command-line arguments for `sentinel generate-docker`.
@@ -193,6 +221,12 @@ pub struct WatchArgs {
     #[arg(long, default_value = "datadoghq.com", value_name = "SITE",
           value_parser = ["datadoghq.com", "datadoghq.eu"])]
     pub datadog_site: String,
+    /// Persist alert/hysteresis state to this file across restarts (atomic writes)
+    #[arg(long = "state-file", value_name = "PATH")]
+    pub state_file: Option<std::path::PathBuf>,
+    /// Stop after this many watch iterations (default: run forever)
+    #[arg(long = "max-iterations", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_iterations: Option<u64>,
     /// Microsoft Teams incoming webhook URL for Adaptive Card alerts
     #[arg(
         long = "alert-teams",
@@ -1225,4 +1259,20 @@ pub struct HealthMatrixArgs {
     pub rent_fee_per_kib: Option<u64>,
     #[arg(long, requires = "rent_fee_per_kib", value_parser = clap::value_parser!(u64).range(1..))]
     pub rent_denominator: Option<u64>,
+}
+
+#[derive(Args, Debug)]
+pub struct EventsArgs {
+    pub contract_id: String,
+    /// First ledger to include (defaults to the latest 100 ledgers)
+    #[arg(long,value_parser=clap::value_parser!(u32).range(1..))]
+    pub start_ledger: Option<u32>,
+    #[arg(long,default_value="all",value_parser=["all","ttl-extension","archived","restored"])]
+    pub kind: String,
+    #[arg(long,default_value="text",value_parser=["text","json","ndjson"])]
+    pub format: String,
+    #[arg(long, env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    #[arg(long, default_value = "testnet")]
+    pub network: String,
 }

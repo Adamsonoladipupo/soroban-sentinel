@@ -23,6 +23,32 @@ pub const MAX_KEYS_PER_REQUEST: usize = 200;
 /// Maximum number of JSON-RPC calls sent in one HTTP batch.
 pub const MAX_BATCH_REQUESTS: usize = 20;
 
+/// JSON-RPC error code returned when a request parameter (e.g. a ledger key) is invalid.
+pub const INVALID_PARAMS_ERROR_CODE: i64 = -32602;
+
+/// Maximum number of extra probe requests a single `get_ledger_entries` call may
+/// spend bisecting chunks that failed with `-32602`. Bounds request amplification
+/// when many keys in a large batch are malformed.
+pub const MAX_BISECTION_PROBES: usize = 64;
+
+/// Outcome of a `get_ledger_entries` call with partial-failure isolation.
+///
+/// Valid entries are preserved even when some keys were rejected by the RPC
+/// node with `-32602`; the offending keys are reported in `isolated_keys`
+/// instead of failing the whole batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LedgerBatchOutcome {
+    /// Entries successfully returned for valid keys.
+    pub entries: Vec<RawLedgerEntry>,
+    /// Keys isolated as individually invalid (or left unresolved when the
+    /// probe bound was reached).
+    pub isolated_keys: Vec<String>,
+    /// Human-readable diagnostics for isolated keys / exhausted probe budget.
+    pub warnings: Vec<String>,
+    /// Number of extra bisection probe requests spent isolating bad keys.
+    pub probe_count: usize,
+}
+
 /// Default maximum retry attempts for transient errors (HTTP 429 / 503).
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 
@@ -160,6 +186,149 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     }
 }
 
+/// Default `User-Agent` sent by [`SorobanRpcClient`]: `soroban-sentinel/<version>`.
+pub fn default_user_agent() -> String {
+    format!("soroban-sentinel/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Per-request telemetry passed to an [`RpcClientConfig`] latency hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcRequestTelemetry {
+    /// JSON-RPC method name (or `batch` for batched calls).
+    pub method: String,
+    /// Wall-clock latency of the HTTP request (including retries).
+    pub elapsed: Duration,
+    /// HTTP status code, when a response was received.
+    pub status: Option<u16>,
+    /// Whether the request ultimately succeeded at the transport level.
+    pub success: bool,
+}
+
+/// Request-latency telemetry hook invoked after every RPC HTTP request.
+pub type RpcTelemetryHook = Arc<dyn Fn(&RpcRequestTelemetry) + Send + Sync>;
+
+/// HTTP transport configuration for [`SorobanRpcClient`]: `User-Agent`,
+/// custom headers, TCP/HTTP2 keepalive, and connection-pool tuning.
+#[derive(Clone)]
+pub struct RpcClientConfig {
+    /// Request timeout.
+    pub timeout: Duration,
+    /// Custom `User-Agent`; defaults to `soroban-sentinel/<version>`.
+    pub user_agent: Option<String>,
+    /// Extra headers sent with every request (e.g. enterprise proxy auth).
+    /// Values of auth-like headers are redacted in `Debug` output.
+    pub extra_headers: Vec<(String, String)>,
+    /// TCP keepalive interval.
+    pub tcp_keepalive: Option<Duration>,
+    /// HTTP/2 keepalive ping interval.
+    pub http2_keep_alive_interval: Option<Duration>,
+    /// HTTP/2 keepalive ping timeout.
+    pub http2_keep_alive_timeout: Option<Duration>,
+    /// How long idle pooled connections are kept.
+    pub pool_idle_timeout: Option<Duration>,
+    /// Maximum idle pooled connections per host.
+    pub pool_max_idle_per_host: Option<usize>,
+    /// Optional request-latency telemetry hook.
+    pub telemetry_hook: Option<RpcTelemetryHook>,
+}
+
+impl Default for RpcClientConfig {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(10),
+            user_agent: None,
+            extra_headers: Vec::new(),
+            tcp_keepalive: None,
+            http2_keep_alive_interval: None,
+            http2_keep_alive_timeout: None,
+            pool_idle_timeout: None,
+            pool_max_idle_per_host: None,
+            telemetry_hook: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for RpcClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<(String, String)> = self
+            .extra_headers
+            .iter()
+            .map(|(name, value)| {
+                let lower = name.to_ascii_lowercase();
+                if lower.contains("auth") || lower.contains("token") || lower.contains("key") {
+                    (name.clone(), "<redacted>".to_string())
+                } else {
+                    (name.clone(), value.clone())
+                }
+            })
+            .collect();
+        f.debug_struct("RpcClientConfig")
+            .field("timeout", &self.timeout)
+            .field("user_agent", &self.user_agent)
+            .field("extra_headers", &headers)
+            .field("tcp_keepalive", &self.tcp_keepalive)
+            .field("http2_keep_alive_interval", &self.http2_keep_alive_interval)
+            .field("http2_keep_alive_timeout", &self.http2_keep_alive_timeout)
+            .field("pool_idle_timeout", &self.pool_idle_timeout)
+            .field("pool_max_idle_per_host", &self.pool_max_idle_per_host)
+            .field(
+                "telemetry_hook",
+                &self.telemetry_hook.as_ref().map(|_| "<hook>"),
+            )
+            .finish()
+    }
+}
+
+impl RpcClientConfig {
+    /// Build a validated `reqwest::Client` from this configuration.
+    fn build_http_client(&self) -> SentinelResult<reqwest::Client> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in &self.extra_headers {
+            let header_name =
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                    SentinelError::SerializationError(format!(
+                        "invalid RPC header name '{name}': {e}"
+                    ))
+                })?;
+            let header_value = reqwest::header::HeaderValue::from_str(value).map_err(|e| {
+                SentinelError::SerializationError(format!(
+                    "invalid RPC header value for '{name}': {e}"
+                ))
+            })?;
+            headers.insert(header_name, header_value);
+        }
+        let user_agent = self.user_agent.clone().unwrap_or_else(default_user_agent);
+        reqwest::header::HeaderValue::from_str(&user_agent).map_err(|e| {
+            SentinelError::SerializationError(format!("invalid RPC User-Agent: {e}"))
+        })?;
+        let mut builder = reqwest::Client::builder()
+            .timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::limited(3))
+            .gzip(true)
+            .zstd(true)
+            .user_agent(user_agent)
+            .default_headers(headers);
+        if let Some(keepalive) = self.tcp_keepalive {
+            builder = builder.tcp_keepalive(keepalive);
+        }
+        if let Some(interval) = self.http2_keep_alive_interval {
+            builder = builder.http2_keep_alive_interval(interval);
+        }
+        if let Some(timeout) = self.http2_keep_alive_timeout {
+            builder = builder.http2_keep_alive_timeout(timeout);
+        }
+        if let Some(idle) = self.pool_idle_timeout {
+            builder = builder.pool_idle_timeout(idle);
+        }
+        if let Some(max_idle) = self.pool_max_idle_per_host {
+            builder = builder.pool_max_idle_per_host(max_idle);
+        }
+        builder.build().map_err(|e| {
+            SentinelError::InvalidRpcUrl(format!("failed to build RPC HTTP client: {e}"))
+        })
+    }
+}
+
 /// Subset of a `simulateTransaction` JSON-RPC result used for fee caching.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,12 +340,22 @@ struct SimulateTransactionResult {
 }
 
 /// JSON-RPC 2.0 client for interacting with Soroban RPC nodes.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SorobanRpcClient {
     rpc_url: String,
     http_client: reqwest::Client,
     retry_policy: RetryPolicy,
     simulation_cache: Option<Arc<SimulationCache>>,
+    telemetry_hook: Option<RpcTelemetryHook>,
+}
+
+impl std::fmt::Debug for SorobanRpcClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SorobanRpcClient")
+            .field("rpc_url", &self.rpc_url)
+            .field("retry_policy", &self.retry_policy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SorobanRpcClient {
@@ -187,31 +366,49 @@ impl SorobanRpcClient {
 
     /// Create a new `SorobanRpcClient` with a configurable request timeout.
     pub fn new_with_timeout(rpc_url: impl Into<String>, timeout: Duration) -> Self {
-        let http_client = reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::limited(3))
-            .gzip(true)
-            .zstd(true)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let config = RpcClientConfig {
+            timeout,
+            ..RpcClientConfig::default()
+        };
+        let rpc_url = rpc_url.into();
+        Self::with_config(rpc_url.clone(), config).unwrap_or_else(|_| Self {
+            rpc_url,
+            http_client: reqwest::Client::new(),
+            retry_policy: RetryPolicy::default(),
+            simulation_cache: None,
+            telemetry_hook: None,
+        })
+    }
 
-        Self {
+    /// Create a `SorobanRpcClient` with full transport configuration
+    /// (keepalive, pool tuning, custom headers, telemetry hook).
+    ///
+    /// Returns [`SentinelError::SerializationError`] for invalid header
+    /// names/values or `User-Agent`, and [`SentinelError::InvalidRpcUrl`]
+    /// if the HTTP client cannot be built.
+    pub fn with_config(
+        rpc_url: impl Into<String>,
+        config: RpcClientConfig,
+    ) -> SentinelResult<Self> {
+        let http_client = config.build_http_client()?;
+        Ok(Self {
             rpc_url: rpc_url.into(),
             http_client,
             retry_policy: RetryPolicy::default(),
             simulation_cache: None,
-        }
+            telemetry_hook: config.telemetry_hook.clone(),
+        })
     }
 
     /// Set a custom request timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.http_client = reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::limited(3))
-            .gzip(true)
-            .zstd(true)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let config = RpcClientConfig {
+            timeout,
+            ..RpcClientConfig::default()
+        };
+        if let Ok(client) = config.build_http_client() {
+            self.http_client = client;
+        }
         self
     }
 
@@ -222,6 +419,7 @@ impl SorobanRpcClient {
             http_client,
             retry_policy: RetryPolicy::default(),
             simulation_cache: None,
+            telemetry_hook: None,
         }
     }
 
@@ -239,6 +437,83 @@ impl SorobanRpcClient {
     /// Returns the active retry policy.
     pub fn retry_policy(&self) -> &RetryPolicy {
         &self.retry_policy
+    }
+
+    /// Fetch ledger entries, isolating keys the RPC node rejects with
+    /// JSON-RPC `-32602` (invalid params) via bounded binary-split probing.
+    ///
+    /// Successful chunks and transient HTTP 429/503 retries cost zero extra
+    /// RPC calls: probing only starts after a multi-key chunk fails with
+    /// `-32602`, and total probes are capped at [`MAX_BISECTION_PROBES`].
+    pub async fn get_ledger_entries_with_isolation(
+        &self,
+        keys_xdr_base64: &[String],
+    ) -> SentinelResult<LedgerBatchOutcome> {
+        let mut outcome = LedgerBatchOutcome::default();
+        if keys_xdr_base64.is_empty() {
+            return Ok(outcome);
+        }
+        for chunk in keys_xdr_base64.chunks(MAX_KEYS_PER_REQUEST) {
+            match get_ledger_entries_chunk(self, chunk).await {
+                Ok(entries) => outcome.entries.extend(entries),
+                Err(error) if is_invalid_params(&error) && chunk.len() > 1 => {
+                    self.bisect_chunk(chunk, &mut outcome).await?;
+                }
+                // A single-key chunk has nothing to isolate: propagate the
+                // RPC error so callers still see the failure instead of an
+                // empty (archived-looking) result.
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Iteratively binary-split a chunk that failed with `-32602`, keeping
+    /// entries from valid sub-chunks and isolating single offending keys.
+    async fn bisect_chunk(
+        &self,
+        chunk: &[String],
+        outcome: &mut LedgerBatchOutcome,
+    ) -> SentinelResult<()> {
+        // FIFO queue of [start, end) ranges keeps entries in key order.
+        let mut queue: std::collections::VecDeque<(usize, usize)> =
+            std::collections::VecDeque::new();
+        let mid = chunk.len() / 2;
+        queue.push_back((0, mid));
+        queue.push_back((mid, chunk.len()));
+        while let Some((start, end)) = queue.pop_front() {
+            if outcome.probe_count >= MAX_BISECTION_PROBES {
+                outcome.warnings.push(format!(
+                    "bisection probe bound ({MAX_BISECTION_PROBES}) reached; {} key(s) left unresolved",
+                    end - start
+                        + queue.iter().map(|(s, e)| e - s).sum::<usize>()
+                ));
+                outcome.isolated_keys.extend_from_slice(&chunk[start..end]);
+                for (s, e) in queue.drain(..) {
+                    outcome.isolated_keys.extend_from_slice(&chunk[s..e]);
+                }
+                break;
+            }
+            outcome.probe_count += 1;
+            match get_ledger_entries_chunk(self, &chunk[start..end]).await {
+                Ok(entries) => outcome.entries.extend(entries),
+                Err(error) if is_invalid_params(&error) => {
+                    if end - start == 1 {
+                        outcome.isolated_keys.push(chunk[start].clone());
+                        outcome.warnings.push(format!(
+                            "isolated invalid ledger key {}: {error}",
+                            chunk[start]
+                        ));
+                    } else {
+                        let mid = start + (end - start) / 2;
+                        queue.push_front((mid, end));
+                        queue.push_front((start, mid));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     pub async fn get_health(&self) -> SentinelResult<crate::ports::reader::RpcHealth> {
@@ -340,7 +615,34 @@ impl SorobanRpcClient {
         Ok(entry)
     }
 
-    async fn send_rpc_payload<P: Serialize + Sync + ?Sized>(
+    async fn send_rpc_payload_labeled<P: Serialize + Sync + ?Sized>(
+        &self,
+        payload: &P,
+        retryable: bool,
+        method_label: &str,
+    ) -> SentinelResult<Vec<u8>> {
+        let started = std::time::Instant::now();
+        let result = self.send_rpc_payload_inner(payload, retryable).await;
+        if let Some(hook) = &self.telemetry_hook {
+            hook(&RpcRequestTelemetry {
+                method: method_label.to_string(),
+                elapsed: started.elapsed(),
+                status: match &result {
+                    Ok(_) => Some(200),
+                    Err(SentinelError::RpcResponseError { code, .. })
+                        if (100..600).contains(code) =>
+                    {
+                        Some(*code as u16)
+                    }
+                    Err(_) => None,
+                },
+                success: result.is_ok(),
+            });
+        }
+        result
+    }
+
+    async fn send_rpc_payload_inner<P: Serialize + Sync + ?Sized>(
         &self,
         payload: &P,
         retryable: bool,
@@ -441,7 +743,7 @@ impl SorobanRpcClient {
             params,
         };
         let body = self
-            .send_rpc_payload(&request_payload, method != "sendTransaction")
+            .send_rpc_payload_labeled(&request_payload, method != "sendTransaction", method)
             .await?;
         let rpc_response: JsonRpcResponse<R> = serde_json::from_slice(&body).map_err(|error| {
             SentinelError::SerializationError(format!("Failed to parse JSON-RPC response: {error}"))
@@ -485,7 +787,11 @@ impl LedgerReader for SorobanRpcClient {
 
         let chunks: Vec<&[String]> = keys_xdr_base64.chunks(MAX_KEYS_PER_REQUEST).collect();
         if chunks.len() == 1 {
-            return get_ledger_entries_chunk(self, chunks[0]).await;
+            let outcome = self.get_ledger_entries_with_isolation(chunks[0]).await?;
+            for warning in &outcome.warnings {
+                tracing::warn!("{warning}");
+            }
+            return Ok(outcome.entries);
         }
 
         let mut all_entries = Vec::new();
@@ -509,12 +815,28 @@ impl LedgerReader for SorobanRpcClient {
                     continue;
                 };
                 if let Some(error) = response.error {
-                    tracing::warn!(
-                        rpc.request_id = id,
-                        rpc.error_code = error.code,
-                        rpc.error_message = %error.message,
-                        "getLedgerEntries batch item failed"
-                    );
+                    if error.code == INVALID_PARAMS_ERROR_CODE {
+                        // Isolate the offending key(s) in this chunk instead
+                        // of dropping every valid entry in it.
+                        let chunk = batch[id - first_id];
+                        let mut outcome = LedgerBatchOutcome::default();
+                        if chunk.len() == 1 {
+                            outcome.isolated_keys.push(chunk[0].clone());
+                        } else {
+                            self.bisect_chunk(chunk, &mut outcome).await?;
+                        }
+                        for warning in &outcome.warnings {
+                            tracing::warn!("{warning}");
+                        }
+                        all_entries.extend(outcome.entries);
+                    } else {
+                        tracing::warn!(
+                            rpc.request_id = id,
+                            rpc.error_code = error.code,
+                            rpc.error_message = %error.message,
+                            "getLedgerEntries batch item failed"
+                        );
+                    }
                     continue;
                 }
                 let Some(result) = response.result else {
@@ -599,6 +921,13 @@ impl LedgerReader for SorobanRpcClient {
     }
 }
 
+fn is_invalid_params(error: &SentinelError) -> bool {
+    matches!(
+        error,
+        SentinelError::RpcResponseError { code, .. } if *code == INVALID_PARAMS_ERROR_CODE
+    )
+}
+
 async fn get_ledger_entries_chunk(
     client: &SorobanRpcClient,
     keys: &[String],
@@ -618,7 +947,9 @@ async fn send_rpc_batch(
     client: &SorobanRpcClient,
     requests: &[JsonRpcRequest<GetLedgerEntriesParams<'_>>],
 ) -> SentinelResult<BTreeMap<u64, JsonRpcResponse<serde_json::Value>>> {
-    let body = client.send_rpc_payload(requests, true).await?;
+    let body = client
+        .send_rpc_payload_labeled(requests, true, "batch")
+        .await?;
     let batch: Vec<JsonRpcResponse<serde_json::Value>> =
         serde_json::from_slice(&body).map_err(|error| {
             SentinelError::SerializationError(format!(
