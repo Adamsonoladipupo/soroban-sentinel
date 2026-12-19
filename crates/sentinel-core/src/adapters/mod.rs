@@ -28,8 +28,10 @@ pub use snapshot::{
     SNAPSHOT_FORMAT_VERSION,
 };
 pub use soroban_rpc::{
-    validate_rpc_url, RetryPolicy, SorobanRpcClient, DEFAULT_BASE_RETRY_DELAY_MS,
-    DEFAULT_MAX_RETRIES, MAX_BATCH_REQUESTS, MAX_KEYS_PER_REQUEST, MAX_RPC_RESPONSE_BYTES,
+    default_user_agent, validate_rpc_url, LedgerBatchOutcome, RetryPolicy, RpcClientConfig,
+    RpcRequestTelemetry, RpcTelemetryHook, SorobanRpcClient, DEFAULT_BASE_RETRY_DELAY_MS,
+    DEFAULT_MAX_RETRIES, INVALID_PARAMS_ERROR_CODE, MAX_BATCH_REQUESTS, MAX_BISECTION_PROBES,
+    MAX_KEYS_PER_REQUEST, MAX_RPC_RESPONSE_BYTES,
 };
 pub use stellar_account::fetch_account_signer_config;
 pub use wasm_sections::{analyze_wasm, MAX_WASM_ANALYSIS_BYTES};
@@ -37,11 +39,12 @@ pub use webhook::WebhookAlertNotifier;
 pub use xdr_keys::{
     derive_contract_code_key, derive_contract_data_entry_size_config_key,
     derive_contract_instance_key, derive_persistent_key_from_scval, derive_persistent_symbol_key,
-    derive_persistent_xdr_key, derive_sac_allowance_key, derive_sac_balance_key,
-    derive_state_archival_config_key, derive_temporary_key_from_scval, derive_temporary_symbol_key,
-    extract_instance_storage_breakdown, extract_sac_asset_info,
-    extract_wasm_hash_from_instance_entry, parse_contract_id, safe_xdr_limits, summarize_scval,
-    KeyPatternMatcher, XDR_MAX_BYTE_LENGTH, XDR_MAX_RECURSION_DEPTH,
+    derive_persistent_xdr_key, derive_sac_admin_key, derive_sac_allowance_key,
+    derive_sac_balance_key, derive_state_archival_config_key, derive_temporary_key_from_scval,
+    derive_temporary_symbol_key, extract_instance_storage_breakdown, extract_sac_admin_address,
+    extract_sac_asset_info, extract_wasm_hash_from_instance_entry, parse_contract_id,
+    safe_xdr_limits, summarize_scval, KeyPatternMatcher, XDR_MAX_BYTE_LENGTH,
+    XDR_MAX_RECURSION_DEPTH,
 };
 
 #[cfg(feature = "fuzzing")]
@@ -53,3 +56,4 @@ pub mod wasm_spec;
 
 pub mod fee_bump;
 pub use fee_bump::{inspect_transaction_envelope, unwrap_fee_bump_envelope, InspectedEnvelope};
+mod events;

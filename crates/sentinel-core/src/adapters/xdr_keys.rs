@@ -250,6 +250,54 @@ pub fn derive_sac_allowance_key(
     derive_persistent_key_from_scval(contract_id, key_scval)
 }
 
+/// Derives the base64-encoded `LedgerKey` XDR for a Stellar Asset Contract
+/// (SAC) admin entry (`DataKey::Admin`, a unit contracttype variant encoding
+/// as `Vec([Symbol("Admin")])`, matching the `Balance`/`Allowance` shape).
+pub fn derive_sac_admin_key(contract_id: &[u8; 32]) -> SentinelResult<String> {
+    let admin_sym = ScSymbol("Admin".try_into().map_err(|e| {
+        SentinelError::SerializationError(format!("Failed to create Admin symbol: {e}"))
+    })?);
+    let sc_vec: ScVec = vec![ScVal::Symbol(admin_sym)].try_into().map_err(|e| {
+        SentinelError::SerializationError(format!("Failed to create ScVec for Admin key: {e}"))
+    })?;
+    derive_persistent_key_from_scval(contract_id, ScVal::Vec(Some(sc_vec)))
+}
+
+/// Extracts the SAC admin address (`DataKey::Admin`) from an instance
+/// entry's storage map, when present. Accepts either the bare
+/// `Symbol("Admin")` key or the `Vec([Symbol("Admin")])` contracttype shape.
+pub fn extract_sac_admin_address(entry_xdr_base64: &str) -> SentinelResult<Option<String>> {
+    let entry_data = if let Ok(entry) =
+        LedgerEntry::from_xdr_base64(entry_xdr_base64, safe_xdr_limits())
+    {
+        entry.data
+    } else {
+        LedgerEntryData::from_xdr_base64(entry_xdr_base64, safe_xdr_limits()).map_err(|e| {
+            SentinelError::InvalidXdrKey(format!("Failed to decode base64 instance entry XDR: {e}"))
+        })?
+    };
+    if let LedgerEntryData::ContractData(contract_data) = entry_data {
+        if let ScVal::ContractInstance(instance) = contract_data.val {
+            if let Some(storage_map) = instance.storage {
+                for entry in storage_map.0.iter() {
+                    let is_admin = match &entry.key {
+                        ScVal::Symbol(sym) => sym.0.to_string() == "Admin",
+                        ScVal::Vec(Some(vec)) => {
+                            vec.0.len() == 1
+                                && matches!(&vec.0[0], ScVal::Symbol(sym) if sym.0.to_string() == "Admin")
+                        }
+                        _ => false,
+                    };
+                    if is_admin {
+                        return Ok(scval_to_address_strkey(&entry.val));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Produces a human-readable summary of an `ScVal` key.
 pub fn summarize_scval(scval: &ScVal) -> String {
     match scval {

@@ -52,3 +52,35 @@ fn key_discovery_reads_a_sample_wasm_spec_and_ignores_non_storage_types() {
         ));
     }
 }
+
+use sentinel_core::{derive_sac_admin_key, derive_sac_allowance_key};
+use stellar_xdr::curr::ReadXdr;
+
+#[test]
+fn sac_admin_and_allowance_keys_are_canonical_and_validated() {
+    let contract = [7u8; 32];
+    let admin = derive_sac_admin_key(&contract).unwrap();
+    assert_eq!(admin, derive_sac_admin_key(&contract).unwrap());
+    let decoded = LedgerKey::from_xdr_base64(&admin, Limits::none()).unwrap();
+    match decoded {
+        LedgerKey::ContractData(data) => {
+            assert_eq!(data.durability, ContractDataDurability::Persistent);
+            match data.key {
+                ScVal::Vec(Some(vec)) => {
+                    assert_eq!(vec.0.len(), 1);
+                    assert!(
+                        matches!(&vec.0[0], ScVal::Symbol(sym) if sym.0.to_string() == "Admin")
+                    );
+                }
+                other => panic!("expected Vec([Admin]), got {other:?}"),
+            }
+        }
+        other => panic!("expected ContractData key, got {other:?}"),
+    }
+    // Allowance validates G.../C... strkeys for both parties.
+    let holder = stellar_strkey::ed25519::PublicKey([1u8; 32]).to_string();
+    let spender = stellar_strkey::Contract([2u8; 32]).to_string();
+    assert!(derive_sac_allowance_key(&contract, &holder, &spender).is_ok());
+    assert!(derive_sac_allowance_key(&contract, "not-an-address", &spender).is_err());
+    assert!(derive_sac_allowance_key(&contract, &holder, "GINVALID").is_err());
+}

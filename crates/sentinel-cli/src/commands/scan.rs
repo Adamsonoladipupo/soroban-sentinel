@@ -840,6 +840,9 @@ pub fn network_passphrase(network: &str) -> &'static str {
 /// Unknown targets without a close match fall through to the normal
 /// "Invalid contract address" handling.
 fn apply_alias(args: &mut ScanArgs) -> Result<(), i32> {
+    resolve_alias(&mut args.contract_id)
+}
+pub(super) fn resolve_alias(target_id: &mut String) -> Result<(), i32> {
     use sentinel_core::domain::alias::{AliasError, AliasRegistry};
 
     #[derive(serde::Deserialize)]
@@ -849,7 +852,7 @@ fn apply_alias(args: &mut ScanArgs) -> Result<(), i32> {
         aliases: std::collections::BTreeMap<String, String>,
     }
 
-    let target = args.contract_id.trim().to_string();
+    let target = target_id.trim().to_string();
     if stellar_strkey::Contract::from_string(&target).is_ok() {
         return Ok(());
     }
@@ -880,7 +883,7 @@ fn apply_alias(args: &mut ScanArgs) -> Result<(), i32> {
 
     match registry.resolve(&target) {
         Ok(contract_id) => {
-            args.contract_id = contract_id;
+            *target_id = contract_id;
             Ok(())
         }
         Err(error @ AliasError::UnknownWithSuggestion { .. }) => {
